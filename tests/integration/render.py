@@ -25,6 +25,19 @@ elif sys.argv[1] == "timeouts":
 elif sys.argv[1] == "metrics":
     config["metrics"] = {"interval": 2}
     prefix = "admin:\n  address: {socket_address: {address: 0.0.0.0, port_value: 9901}}\n" + prefix
+elif sys.argv[1] == "challenge":
+    # A route with the module disabled, under the reserved prefix: the prefix
+    # must still be inspected and never reach the backend.
+    route = "                        - match: {prefix: /}"
+    start = prefix.index("                        - match: {path: /ready}")
+    disabled = prefix[start:prefix.index(route)].replace("/ready", "/crowdsec-internal/challenge/disabled/").replace(
+        "{path:", "{prefix:").replace("&module", "*module")
+    module = disabled.index("                                name: crowdsec")
+    disabled = disabled[:module] + disabled[disabled.index("                              filter_name:", module):]
+    prefix = prefix.replace(route, disabled + route, 1)
+    config["access_metadata"] = True
+    config["appsec"]["failure_action"] = "passthrough"
+    config["excluded_locations"].append("/crowdsec-internal/challenge/excluded")
 elif sys.argv[1] in ("live","captcha"):
     config["lapi"] = {
         "mode": "live",

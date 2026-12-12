@@ -24,6 +24,7 @@ services:
       - ./bouncer_key:/run/secrets/bouncer_key_envoy:ro
       - ./acquis.yaml:/etc/crowdsec/acquis.d/appsec.yaml:ro
       - ./appsec.yaml:/etc/crowdsec/appsec-configs/integration.yaml:ro
+      - ./challenge.yaml:/etc/crowdsec/appsec-configs/challenge.yaml:ro
       - ./rule.yaml:/etc/crowdsec/appsec-rules/marker.yaml:ro
   backend:
     image: python:3.13-alpine

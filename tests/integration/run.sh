@@ -32,6 +32,12 @@ if [ "$mode" = timeouts ]; then
     check startup
     exit 0
 fi
+if [ "$mode" = challenge ]; then
+    check challenge
+    compose stop crowdsec
+    check challenge-unavailable
+    exit 0
+fi
 ip=$(check ip)
 if [ "$mode" = captcha ]; then
     decisions add --ip "$ip" --duration 3m --type captcha

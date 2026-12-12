@@ -3,6 +3,7 @@ listen_addr: 0.0.0.0:7422
 path: /
 appsec_configs:
   - integration/appsec
+  - integration/challenge
 body_read_timeout: 90s
 labels:
   type: appsec

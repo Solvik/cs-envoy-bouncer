@@ -156,6 +156,69 @@ def captcha(banned):
     print("OK ", widget.decode(), "validation, redirect, signed cookie and AppSec after clearance")
 
 
+def get(path, ua="integration-test"):
+    headers = HEADERS | {"User-Agent": ua}
+    conn = http.client.HTTPConnection(HOST, PORT, timeout=10)
+    try:
+        conn.request("GET", path, headers=headers)
+        r = conn.getresponse()
+        return r.status, r.getheaders(), r.read()
+    finally:
+        conn.close()
+
+
+def no_internal_at_backend():
+    status, data = request("/health")
+    assert status == 200 and json.loads(data)["internal"] == 0, (status, data)
+
+
+def challenge(down):
+    prefix = "/crowdsec-internal/challenge/"
+    for path in (prefix + "does-not-exist", "/health/../crowdsec-internal/challenge/does-not-exist",
+                 prefix + "disabled/x", prefix + "excluded", prefix + "excluded?a=1"):
+        status, _, data = get(path)
+        assert status == 404, (path, status, data[:150])
+        assert b'"leaks"' not in data, (path, data[:150])
+    if down:
+        # AppSec is unreachable and failure_action is passthrough: the prefix
+        # still must not fall through to the upstream.
+        assert get("/")[0] == 200
+        no_internal_at_backend()
+        print("OK  AppSec down with passthrough: ordinary traffic passes, challenge prefix stays 404")
+        return
+    # failure_action is passthrough, so "allowed" succeeds before AppSec is up.
+    deadline = time.monotonic() + 40
+    while True:
+        status, headers, page = get("/", "challenge-me")
+        if b'"leaks"' not in page or time.monotonic() > deadline:
+            break
+        time.sleep(0.5)
+    names = [k.lower() for k, _ in headers]
+    assert status == 200, (status, page[:200])
+    assert names.count("content-security-policy") == 1, headers
+    assert names.count("content-type") == 1, headers
+    assert names.count("cache-control") == 1 and "no-store" in dict((k.lower(), v) for k, v in headers)["cache-control"], headers
+    assert b"/crowdsec-internal/challenge/" in page, page[:300]
+    assert len(page) > 1000
+    print("OK  challenge page served verbatim:", len(page), "bytes,", [k for k, _ in headers])
+    status, _, data = get("/")
+    assert status == 200 and b'"leaks"' in data
+    status, headers, js = get(prefix + "fpscanner.js")
+    assert status == 200 and js, (status, js[:100])
+    ctype = dict((k.lower(), v) for k, v in headers).get("content-type", "")
+    assert "javascript" in ctype, headers
+    print("OK  fpscanner.js (challenge asset) served by AppSec:", len(js), "bytes", ctype)
+    status, _, data = get(prefix + "does-not-exist")
+    assert status == 404
+    # A challenge-flagged client under the prefix on a disabled route and an
+    # excluded path is also inspected, not forwarded.
+    for path in (prefix + "disabled/fpscanner.js", prefix + "excluded"):
+        status, _, data = get(path, "challenge-me")
+        assert status == 200 and b'"leaks"' not in data, (path, status, data[:100])
+    no_internal_at_backend()
+    print("OK  challenge prefix 404 locally (incl. dot-segment, disabled route, excluded path); backend saw 0 internal requests")
+
+
 def main(mode, *args):
     if mode == "timeouts":
         started = time.monotonic()
@@ -187,6 +250,10 @@ def main(mode, *args):
         print("OK  Envoy processed and dropped counters, LAPI usage metrics and active decisions")
     elif mode in ("captcha", "captcha-ban"):
         captcha(mode == "captcha-ban")
+    elif mode == "challenge":
+        challenge(False)
+    elif mode == "challenge-unavailable":
+        challenge(True)
     elif mode == "ip":
         print(socket.gethostbyname(socket.gethostname()))
     elif mode == "range":

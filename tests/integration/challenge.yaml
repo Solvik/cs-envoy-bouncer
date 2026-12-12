@@ -1,0 +1,7 @@
+# CrowdSec v1.8.3 silently ignores `on_challenge` (it only exists on master),
+# so the challenge is triggered from post_eval.
+name: integration/challenge
+post_eval:
+  - filter: 'req.Header.Get("User-Agent") contains "challenge-me"'
+    apply:
+      - SendChallenge()
