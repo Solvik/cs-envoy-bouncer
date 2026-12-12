@@ -52,14 +52,14 @@ enum Remedy {
     Ban,
 }
 
-// Only the interstitial served to a visitor counts as dropped. A challenge
-// answered under the reserved prefix is engine traffic (assets, submit).
 /// The challenge prefix is reserved only when the path matches and neither the
 /// filter-level nor the route-level `reserve_internal_path` switch is off.
 fn reserved(internal: bool, filter: bool, route: bool) -> bool {
     internal && filter && route
 }
 
+// Only the interstitial served to a visitor counts as dropped. A challenge
+// answered under the reserved prefix is engine traffic (assets, submit).
 fn counts_as_dropped(remedy: Remedy, internal: bool) -> bool {
     !(remedy == Remedy::Challenge && internal)
 }

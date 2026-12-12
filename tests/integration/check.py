@@ -230,6 +230,14 @@ def challenge(down):
     status, _, data = get(prefix + "open", host="open.test")
     assert status == 200 and b'"leaks"' in data, (status, data[:150])
     assert open_internal_at_backend() == before + 1
+    # AppSec still runs there, so the engine answers its own challenge assets
+    # even with the reservation off: nothing reaches the backend.
+    before = open_internal_at_backend()
+    status, headers, js = get(prefix + "fpscanner.js", host="open.test")
+    ctype = dict((k.lower(), v) for k, v in headers).get("content-type", "")
+    print("OBSERVED open.test fpscanner.js:", status, ctype, len(js), js[:60])
+    assert status == 200 and js and "javascript" in ctype and b'"leaks"' not in js, (status, ctype, js[:100])
+    assert open_internal_at_backend() == before
     no_internal_at_backend()
     print("OK  challenge prefix 404 locally (incl. dot-segment, disabled route, excluded path); reserved routes saw 0 internal requests; vhost with reserve_internal_path=false reaches the backend")
 
