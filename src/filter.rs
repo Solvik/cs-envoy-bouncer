@@ -25,11 +25,23 @@ use crate::{
 
 fn client_ip(raw: &[u8]) -> Option<IpAddr> {
     let source = std::str::from_utf8(raw).ok()?;
-    source
+    // An IPv6 zone id (`%eth0`, or `%25eth0` URL-encoded) runs up to the closing
+    // bracket, or to the end of an unbracketed address. It is only valid on IPv6.
+    let (cleaned, zoned) = match source.find('%') {
+        Some(at) => {
+            let end = source[at..].find(']').map_or(source.len(), |i| at + i);
+            (format!("{}{}", &source[..at], &source[end..]), true)
+        }
+        None => (source.to_owned(), false),
+    };
+    let ip = cleaned
         .parse::<IpAddr>()
-        .or_else(|_| source.parse::<SocketAddr>().map(|a| a.ip()))
-        .ok()
-        .map(|ip| ip.to_canonical())
+        .or_else(|_| cleaned.parse::<SocketAddr>().map(|a| a.ip()))
+        .ok()?;
+    if zoned && !ip.is_ipv6() {
+        return None;
+    }
+    Some(ip.to_canonical())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,7 +404,8 @@ impl Filter {
                 }
             }
             Some(Lapi::Live(settings)) => {
-                let query = match Query::new(envoy, settings, ip) {
+                let query = match Query::new(envoy, settings, ip, self.config.fallback_remediation)
+                {
                     Ok(q) => q,
                     Err(reason) => return self.live_failure(envoy, ip, reason),
                 };
@@ -665,11 +678,7 @@ impl<E: EnvoyHttpFilter> HttpFilter<E> for Filter {
         if result != Callout::Success || headers.map(status) != Some(200) {
             return self.live_failure(envoy, ip, "unsuccessful LAPI response");
         }
-        match query.finish(
-            settings,
-            body.unwrap_or_default(),
-            self.config.fallback_remediation,
-        ) {
+        match query.finish(settings, body.unwrap_or_default()) {
             Ok(decision) => self.after_lapi(envoy, ip, decision),
             Err(reason) => self.live_failure(envoy, ip, reason),
         }
@@ -759,6 +768,20 @@ mod tests {
         assert_eq!(client_ip(b"192.0.2.7, 192.0.2.2"), None);
         assert_eq!(client_ip(b"localhost:8080"), None);
         assert_eq!(client_ip(b""), None);
+    }
+
+    #[test]
+    fn source_address_with_zone() {
+        for (raw, expected) in [
+            ("fe80::1%eth0", "fe80::1"),
+            ("[fe80::1%eth0]:443", "fe80::1"),
+            ("[fe80::1%25eth0]:443", "fe80::1"),
+        ] {
+            assert_eq!(client_ip(raw.as_bytes()), Some(expected.parse().unwrap()));
+        }
+        assert_eq!(client_ip(b"%eth0"), None);
+        assert_eq!(client_ip(b"192.0.2.1%x:80"), None);
+        assert_eq!(client_ip(b"192.0.2.1%x"), None);
     }
 
     #[test]

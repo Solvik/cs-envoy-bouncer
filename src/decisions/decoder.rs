@@ -189,6 +189,20 @@ mod tests {
     }
 
     #[test]
+    fn expiring_specific_ban_reveals_less_specific_one() {
+        let now = Instant::now();
+        let data = r#"{"deleted":[],"new":[
+            {"id":1,"scope":"Range","value":"198.51.100.0/24","type":"ban","duration":"2h"},
+            {"id":2,"scope":"Ip","value":"198.51.100.9","type":"ban","duration":"3s"}
+        ]}"#;
+        let cache = decode(data, now).unwrap().apply(None, now);
+        let ip = "198.51.100.9".parse().unwrap();
+        let at = |s| cache.lookup(ip, now + Duration::from_secs(s), Action::Ban);
+        assert_eq!(at(2).unwrap().id, 2);
+        assert_eq!(at(3).unwrap().id, 1);
+    }
+
+    #[test]
     fn mapped_cidr_and_subsecond_ttl() {
         let now = Instant::now();
         let data = r#"{"deleted":[],"new":[

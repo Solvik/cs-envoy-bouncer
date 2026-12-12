@@ -115,6 +115,7 @@ impl LiveCache {
 pub struct Query {
     pub ip: IpAddr,
     cluster: Arc<str>,
+    fallback: Action,
     started: Instant,
 }
 
@@ -123,16 +124,18 @@ impl Query {
         envoy: &impl EnvoyHttpFilter,
         settings: &Live,
         ip: IpAddr,
+        fallback: Action,
     ) -> Result<Self, &'static str> {
         Ok(Self {
             ip,
+            fallback,
             cluster: settings.backend.resolve(envoy)?,
             started: Instant::now(),
         })
     }
 
     fn same_target(&self, other: &Self) -> bool {
-        self.ip == other.ip && self.cluster == other.cluster
+        self.ip == other.ip && self.cluster == other.cluster && self.fallback == other.fallback
     }
 
     pub fn cached(&self, settings: &Live) -> Option<Option<Decision>> {
@@ -166,10 +169,9 @@ impl Query {
         self,
         settings: &Live,
         chunks: &[EnvoyBuffer],
-        fallback: Action,
     ) -> Result<Option<Decision>, &'static str> {
         let body = crate::callout_body(chunks, 1024 * 1024)?;
-        let decision = parse(&body, self.ip, self.started, Instant::now(), fallback)?;
+        let decision = parse(&body, self.ip, self.started, Instant::now(), self.fallback)?;
         if !settings.expiration.ttl(decision.is_some()).is_zero() {
             settings.cache.store(self, decision.clone());
         }
@@ -216,6 +218,7 @@ mod tests {
         Query {
             ip: "2001:db8::17".parse().unwrap(),
             cluster: "gateway-a".into(),
+            fallback: Action::Ban,
             started: Instant::now(),
         }
     }
@@ -339,7 +342,7 @@ mod tests {
         for empty in [b"null".as_slice(), b"[]"] {
             assert!(q
                 .clone()
-                .finish(&config, &[EnvoyBuffer::new(empty)], Action::Ban)
+                .finish(&config, &[EnvoyBuffer::new(empty)])
                 .unwrap()
                 .is_none());
             assert!(q.cached(&config).is_none());
@@ -347,7 +350,7 @@ mod tests {
         for invalid in [b"".as_slice(), b"[", b"{}", b"null true", b"[{}]"] {
             assert!(q
                 .clone()
-                .finish(&config, &[EnvoyBuffer::new(invalid)], Action::Ban)
+                .finish(&config, &[EnvoyBuffer::new(invalid)])
                 .is_err());
         }
     }
@@ -363,7 +366,6 @@ mod tests {
             .finish(
                 &settings,
                 &[EnvoyBuffer::new(&DATA[..21]), EnvoyBuffer::new(&DATA[21..])],
-                Action::Ban,
             )
             .unwrap();
         assert!(different.get(&q, settings.expiration).is_none());
@@ -373,5 +375,32 @@ mod tests {
         };
         assert!(other_route.cached(&settings).is_none());
         assert_eq!(q.cached(&settings).flatten().unwrap().id, 8);
+    }
+
+    // A pick made over an unknown type depends on the configured fallback, so
+    // another configuration with a different fallback must not reuse it.
+    #[test]
+    fn cached_pick_is_not_served_under_another_fallback() {
+        let config = settings();
+        let body = br#"[
+            {"scope":"Ip","value":"2001:db8::17","type":"captcha","id":1,"duration":"1h"},
+            {"scope":"Ip","value":"2001:db8::17","type":"custom","id":2,"duration":"1h"}
+        ]"#;
+        let a = Query {
+            cluster: "fallback-mix".into(),
+            fallback: Action::Captcha,
+            ..query()
+        };
+        let b = Query {
+            fallback: Action::Ban,
+            ..a.clone()
+        };
+        let picked = a.clone().finish(&config, &[EnvoyBuffer::new(body)]);
+        assert_eq!(picked.unwrap().unwrap().id, 1);
+        assert_eq!(a.cached(&config).flatten().unwrap().id, 1);
+        assert!(b.cached(&config).is_none());
+        let picked = b.clone().finish(&config, &[EnvoyBuffer::new(body)]);
+        assert_eq!(picked.unwrap().unwrap().id, 2);
+        assert_eq!(b.cached(&config).flatten().unwrap().id, 2);
     }
 }
