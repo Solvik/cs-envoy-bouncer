@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::{collections::HashMap, net::IpAddr};
 
 use envoy_proxy_dynamic_modules_rust_sdk::{
     abi::{
@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::config::{Action, AppSec};
 
-const MAX_VERDICT: usize = 16 * 1024;
+const MAX_VERDICT: usize = 2 * 1024 * 1024;
 
 fn copy_header(name: &str) -> bool {
     !name.starts_with(':')
@@ -122,6 +122,64 @@ pub struct Response {
 #[derive(Deserialize)]
 struct Verdict {
     action: String,
+    http_status: Option<i64>,
+    user_body_content: Option<String>,
+    user_headers: Option<HashMap<String, Vec<String>>>,
+    user_cookies: Option<Vec<String>>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Page {
+    pub status: u32,
+    pub headers: Vec<(String, Vec<u8>)>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Allow,
+    Act(Action),
+    Challenge(Page),
+}
+
+impl Verdict {
+    fn page(self) -> Result<Outcome, &'static str> {
+        let body = self.user_body_content.unwrap_or_default();
+        if body.is_empty() {
+            return Ok(Outcome::Act(Action::Ban));
+        }
+        let status = self
+            .http_status
+            .filter(|s| (100..=599).contains(s))
+            .ok_or("invalid challenge status")? as u32;
+        let mut headers = Vec::new();
+        for (name, values) in self.user_headers.unwrap_or_default() {
+            let name = name.to_ascii_lowercase();
+            if name.starts_with(':')
+                || matches!(
+                    name.as_str(),
+                    "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "set-cookie"
+                )
+            {
+                continue;
+            }
+            headers.extend(values.into_iter().map(|v| (name.clone(), v.into_bytes())));
+        }
+        headers.extend(
+            self.user_cookies
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| ("set-cookie".to_string(), c.into_bytes())),
+        );
+        if !headers.iter().any(|(k, _)| k == "content-type") {
+            headers.push(("content-type".into(), b"text/html; charset=utf-8".to_vec()));
+        }
+        Ok(Outcome::Challenge(Page {
+            status,
+            headers,
+            body: body.into_bytes(),
+        }))
+    }
 }
 
 impl Response {
@@ -140,21 +198,32 @@ impl Response {
         }
     }
 
-    pub fn verdict(&self, fallback: Action) -> Result<Option<Action>, &'static str> {
+    pub fn verdict(&self, fallback: Action) -> Result<Outcome, &'static str> {
+        if matches!(self.status, 401 | 404 | 500..) {
+            return Err("AppSec engine error");
+        }
+        if self.status == 200 && self.premature {
+            return Err("premature AppSec response");
+        }
         let parsed = (!self.oversized)
             .then(|| serde_json::from_slice::<Verdict>(&self.body).ok())
             .flatten();
-        let action = parsed.as_ref().map(|v| v.action.as_str());
-        match (self.status, action) {
-            (403, Some("captcha")) => Ok(Some(Action::Captcha)),
-            (403, Some("ban") | Some("allow") | None) => Ok(Some(Action::Ban)),
-            (403, _) => Ok(Some(fallback)),
-            (200, _) if self.premature => Err("premature AppSec response"),
-            (200, Some("allow")) => Ok(None),
-            (200, Some("ban")) => Ok(Some(Action::Ban)),
-            (200, Some("captcha")) => Ok(Some(Action::Captcha)),
-            (200, Some(kind)) if !kind.is_empty() => Ok(Some(fallback)),
-            _ => Err("invalid or premature AppSec response"),
+        let Some(verdict) = parsed else {
+            return match self.status {
+                403 => Ok(Outcome::Act(Action::Ban)),
+                _ => Err("invalid or premature AppSec response"),
+            };
+        };
+        if !matches!(self.status, 200 | 403) {
+            return Err("invalid or premature AppSec response");
+        }
+        match verdict.action.as_str() {
+            "allow" if self.status == 200 => Ok(Outcome::Allow),
+            "allow" | "ban" => Ok(Outcome::Act(Action::Ban)),
+            "captcha" => Ok(Outcome::Act(Action::Captcha)),
+            "challenge" => verdict.page(),
+            "" => Err("invalid or premature AppSec response"),
+            _ => Ok(Outcome::Act(fallback)),
         }
     }
 }
@@ -170,9 +239,9 @@ mod tests {
         r.append(br#"{"action":"al"#);
         assert!(r.verdict(Action::Ban).is_err());
         r.append(br#"low"}"#);
-        assert_eq!(r.verdict(Action::Ban), Ok(None));
+        assert_eq!(r.verdict(Action::Ban), Ok(Outcome::Allow));
         r.status = 403;
-        assert_eq!(r.verdict(Action::Ban), Ok(Some(Action::Ban)));
+        assert_eq!(r.verdict(Action::Ban), Ok(Outcome::Act(Action::Ban)));
         r.status = 200;
         r.append(&vec![0; MAX_VERDICT]);
         assert!(r.verdict(Action::Ban).is_err());
@@ -192,14 +261,13 @@ mod tests {
             ("ban", Action::Ban),
             ("captcha", Action::Captcha),
             ("custom", Action::Captcha),
-            ("challenge", Action::Captcha),
         ] {
             let mut r = Response::default();
             r.headers(403, true);
             r.append(serde_json::json!({"action": kind}).to_string().as_bytes());
-            assert_eq!(r.verdict(Action::Captcha), Ok(Some(expected)));
+            assert_eq!(r.verdict(Action::Captcha), Ok(Outcome::Act(expected)));
             r.headers(200, true);
-            assert_eq!(r.verdict(Action::Captcha), Ok(Some(expected)));
+            assert_eq!(r.verdict(Action::Captcha), Ok(Outcome::Act(expected)));
         }
     }
 
@@ -211,5 +279,62 @@ mod tests {
         assert!(!copy_header("transfer-encoding"));
         assert!(copy_header("content-type"));
         assert!(copy_header("cookie"));
+    }
+
+    #[test]
+    fn challenge_on_200_and_403() {
+        for status in [200, 403] {
+            let mut r = Response::default();
+            r.headers(status, true);
+            r.append(serde_json::json!({
+                "action": "challenge", "http_status": 200,
+                "user_body_content": "<html>c</html>",
+                "user_headers": {"Content-Security-Policy": ["default-src 'self'"], "Content-Length": ["9"]},
+                "user_cookies": ["a=1; Path=/", "b=2; Path=/"]
+            }).to_string().as_bytes());
+            let Ok(Outcome::Challenge(page)) = r.verdict(Action::Ban) else { panic!() };
+            assert_eq!(page.status, 200);
+            assert_eq!(page.body, b"<html>c</html>");
+            let cookies: Vec<_> = page.headers.iter().filter(|(k, _)| k == "set-cookie").collect();
+            assert_eq!(cookies.len(), 2);
+            assert!(page.headers.iter().any(|(k, v)| k == "content-security-policy" && v == b"default-src 'self'"));
+            assert!(page.headers.iter().any(|(k, v)| k == "content-type" && v == b"text/html; charset=utf-8"));
+            assert!(!page.headers.iter().any(|(k, _)| k == "content-length"));
+        }
+    }
+
+    #[test]
+    fn challenge_without_body_or_valid_status_fails_closed() {
+        let mut r = Response::default();
+        r.headers(403, true);
+        r.append(br#"{"action":"challenge","http_status":200}"#);
+        assert_eq!(r.verdict(Action::Captcha), Ok(Outcome::Act(Action::Ban)));
+        let mut r = Response::default();
+        r.headers(200, true);
+        r.append(br#"{"action":"challenge","http_status":4294967496,"user_body_content":"x"}"#);
+        assert!(r.verdict(Action::Ban).is_err());
+    }
+
+    #[test]
+    fn engine_errors_are_failures_and_unreadable_403_is_ban() {
+        for status in [401, 404, 500, 502] {
+            let mut r = Response::default();
+            r.headers(status, true);
+            r.append(br#"{"action":"ban","http_status":403}"#);
+            assert!(r.verdict(Action::Ban).is_err(), "{status}");
+        }
+        let mut r = Response::default();
+        r.headers(403, true);
+        r.append(b"not json");
+        assert_eq!(r.verdict(Action::Captcha), Ok(Outcome::Act(Action::Ban)));
+    }
+
+    #[test]
+    fn verdict_up_to_two_mebibytes_is_accepted() {
+        let body = "x".repeat(1_900_000);
+        let mut r = Response::default();
+        r.headers(200, true);
+        r.append(serde_json::json!({"action":"challenge","http_status":200,"user_body_content":body}).to_string().as_bytes());
+        assert!(matches!(r.verdict(Action::Ban), Ok(Outcome::Challenge(_))));
     }
 }

@@ -625,7 +625,13 @@ impl<E: EnvoyHttpFilter> HttpFilter<E> for Filter {
             return self.reject(envoy, 503, "crowdsec_premature_verdict");
         }
         match response.verdict(self.config.fallback_remediation) {
-            Ok(action) => {
+            Ok(outcome) => {
+                // Temporary shim: Task 2 serves real challenge pages.
+                let action = match outcome {
+                    appsec::Outcome::Allow => None,
+                    appsec::Outcome::Act(a) => Some(a),
+                    appsec::Outcome::Challenge(_) => Some(Action::Ban),
+                };
                 self.metadata(
                     envoy,
                     "appsec",
