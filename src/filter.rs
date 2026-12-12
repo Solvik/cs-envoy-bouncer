@@ -54,6 +54,12 @@ enum Remedy {
 
 // Only the interstitial served to a visitor counts as dropped. A challenge
 // answered under the reserved prefix is engine traffic (assets, submit).
+/// The challenge prefix is reserved only when the path matches and neither the
+/// filter-level nor the route-level `reserve_internal_path` switch is off.
+fn reserved(internal: bool, filter: bool, route: bool) -> bool {
+    internal && filter && route
+}
+
 fn counts_as_dropped(remedy: Remedy, internal: bool) -> bool {
     !(remedy == Remedy::Challenge && internal)
 }
@@ -527,9 +533,16 @@ impl<E: EnvoyHttpFilter> HttpFilter<E> for Filter {
             .copied()
             .unwrap_or_default();
         let path = envoy.get_request_header_value(":path");
-        let internal = path
-            .as_ref()
-            .is_some_and(|p| self.config.internal(p.as_slice()));
+        let internal = path.as_ref().is_some_and(|p| {
+            reserved(
+                self.config.internal(p.as_slice()),
+                self.config
+                    .appsec
+                    .as_ref()
+                    .is_some_and(|a| a.reserve_internal_path),
+                route.reserve_internal_path,
+            )
+        });
         self.internal.set(internal);
         let lookup = route.enabled && route.lapi && self.config.lapi.is_some();
         self.inspect
@@ -754,6 +767,20 @@ impl<E: EnvoyHttpFilter> HttpFilter<E> for Filter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reservation_needs_both_flags() {
+        for internal in [false, true] {
+            for filter in [false, true] {
+                for route in [false, true] {
+                    assert_eq!(
+                        reserved(internal, filter, route),
+                        internal && filter && route
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn source_address_preserves_ipv6_and_never_uses_a_header_list() {

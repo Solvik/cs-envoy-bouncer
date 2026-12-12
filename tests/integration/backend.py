@@ -10,6 +10,7 @@ from threading import Lock
 class Backend(BaseHTTPRequestHandler):
     leaks = 0
     internal = 0
+    open_internal = 0
     lock = Lock()
 
     def chunks(self):
@@ -57,10 +58,14 @@ class Backend(BaseHTTPRequestHandler):
             if b"crowdsec-test-deny" in body:
                 Backend.leaks += 1
             if "/crowdsec-internal/" in self.path:
-                Backend.internal += 1
+                if self.headers.get("Host") == "open.test":
+                    Backend.open_internal += 1
+                else:
+                    Backend.internal += 1
             reply = json.dumps({
                 "leaks": Backend.leaks,
                 "internal": Backend.internal,
+                "open_internal": Backend.open_internal,
                 "size": len(body),
                 "sha256": hashlib.sha256(body).hexdigest(),
             }).encode()

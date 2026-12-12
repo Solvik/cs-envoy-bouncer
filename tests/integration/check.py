@@ -156,8 +156,10 @@ def captcha(banned):
     print("OK ", widget.decode(), "validation, redirect, signed cookie and AppSec after clearance")
 
 
-def get(path, ua="integration-test"):
+def get(path, ua="integration-test", host=None):
     headers = HEADERS | {"User-Agent": ua}
+    if host:
+        headers["Host"] = host
     conn = http.client.HTTPConnection(HOST, PORT, timeout=10)
     try:
         conn.request("GET", path, headers=headers)
@@ -170,6 +172,12 @@ def get(path, ua="integration-test"):
 def no_internal_at_backend():
     status, data = request("/health")
     assert status == 200 and json.loads(data)["internal"] == 0, (status, data)
+
+
+def open_internal_at_backend():
+    status, data = request("/health")
+    assert status == 200, (status, data)
+    return json.loads(data)["open_internal"]
 
 
 def challenge(down):
@@ -216,7 +224,14 @@ def challenge(down):
         status, _, data = get(path, "challenge-me")
         assert status == 200 and b'"leaks"' not in data, (path, status, data[:100])
     no_internal_at_backend()
-    print("OK  challenge prefix 404 locally (incl. dot-segment, disabled route, excluded path); backend saw 0 internal requests")
+    # Reservation disabled at virtual-host level: the prefix is an ordinary path
+    # there, forwarded to the backend, and the reserved routes stay unaffected.
+    before = open_internal_at_backend()
+    status, _, data = get(prefix + "open", host="open.test")
+    assert status == 200 and b'"leaks"' in data, (status, data[:150])
+    assert open_internal_at_backend() == before + 1
+    no_internal_at_backend()
+    print("OK  challenge prefix 404 locally (incl. dot-segment, disabled route, excluded path); reserved routes saw 0 internal requests; vhost with reserve_internal_path=false reaches the backend")
 
 
 def main(mode, *args):

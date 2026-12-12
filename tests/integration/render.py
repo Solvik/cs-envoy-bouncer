@@ -35,6 +35,23 @@ elif sys.argv[1] == "challenge":
     module = disabled.index("                                name: crowdsec")
     disabled = disabled[:module] + disabled[disabled.index("                              filter_name:", module):]
     prefix = prefix.replace(route, disabled + route, 1)
+    # A second virtual host with the reservation turned off at vhost level: the
+    # prefix is then an ordinary path there and reaches the backend.
+    vhost = '''                    - name: open
+                      domains: ["open.test"]
+                      typed_per_filter_config:
+                        envoy.filters.http.dynamic_modules:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilterPerRoute
+                          dynamic_module_config: *module
+                          filter_name: crowdsec
+                          filter_config:
+                            "@type": type.googleapis.com/google.protobuf.StringValue
+                            value: '{"reserve_internal_path":false}'
+                      routes:
+                        - match: {prefix: /}
+                          route: {cluster: backend, timeout: 90s}
+'''
+    prefix = prefix.replace("                http_filters:", vhost + "                http_filters:", 1)
     config["access_metadata"] = True
     config["appsec"]["failure_action"] = "passthrough"
     config["excluded_locations"].append("/crowdsec-internal/challenge/excluded")

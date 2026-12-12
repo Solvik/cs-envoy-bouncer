@@ -143,6 +143,7 @@ impl Backend {
 pub struct AppSec {
     pub path: String,
     pub internal_path: String,
+    pub reserve_internal_path: bool,
     pub backend: Backend,
     pub key: Arc<str>,
     pub max_body_bytes: u64,
@@ -165,6 +166,7 @@ pub struct Route {
     pub enabled: bool,
     pub lapi: bool,
     pub appsec: bool,
+    pub reserve_internal_path: bool,
 }
 
 impl Default for Route {
@@ -173,6 +175,7 @@ impl Default for Route {
             enabled: true,
             lapi: true,
             appsec: true,
+            reserve_internal_path: true,
         }
     }
 }
@@ -211,6 +214,7 @@ struct RawLapi {
 struct RawAppSec {
     path: Option<String>,
     internal_path: Option<String>,
+    reserve_internal_path: Option<bool>,
     cluster: Option<String>,
     backend_alias: Option<String>,
     api_key: Option<String>,
@@ -372,6 +376,7 @@ impl RawAppSec {
         Ok(AppSec {
             path,
             internal_path,
+            reserve_internal_path: self.reserve_internal_path.unwrap_or(true),
             backend,
             key: key("appsec", self.api_key, self.api_key_file, lapi)?,
             max_body_bytes: limit.into(),
@@ -457,6 +462,20 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserve_internal_path_defaults_true() {
+        let c = Config::parse(br#"{"appsec":{"cluster":"a","api_key":"k"}}"#).unwrap();
+        assert!(c.appsec.unwrap().reserve_internal_path);
+        let c = Config::parse(
+            br#"{"appsec":{"cluster":"a","api_key":"k","reserve_internal_path":false}}"#,
+        )
+        .unwrap();
+        assert!(!c.appsec.unwrap().reserve_internal_path);
+        assert!(parse_json::<Route>(b"{}").unwrap().reserve_internal_path);
+        let r = parse_json::<Route>(br#"{"reserve_internal_path":false}"#).unwrap();
+        assert!(!r.reserve_internal_path && r.enabled && r.lapi && r.appsec);
+    }
 
     #[test]
     fn internal_path_prefix_matching() {
