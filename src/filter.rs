@@ -40,6 +40,12 @@ enum Remedy {
     Ban,
 }
 
+// Only the interstitial served to a visitor counts as dropped. A challenge
+// answered under the reserved prefix is engine traffic (assets, submit).
+fn counts_as_dropped(remedy: Remedy, internal: bool) -> bool {
+    !(remedy == Remedy::Challenge && internal)
+}
+
 fn combine(lapi: Option<Action>, appsec: &Outcome, captcha_solved: bool) -> Remedy {
     let rank = |r| match r {
         Remedy::Allow => 0,
@@ -205,7 +211,9 @@ impl Filter {
                 Remedy::Challenge => "challenge",
                 _ => "ban",
             };
-            self.counters.dropped(envoy, ip, origin, kind);
+            if counts_as_dropped(remedy, self.internal.get()) {
+                self.counters.dropped(envoy, ip, origin, kind);
+            }
             self.metadata(envoy, "origin", origin);
             self.metadata(envoy, "result", kind);
         }
@@ -519,7 +527,9 @@ impl<E: EnvoyHttpFilter> HttpFilter<E> for Filter {
             return Headers::StopIteration;
         };
         self.ip.set(Some(ip));
-        self.counters.processed(envoy, ip);
+        if !internal {
+            self.counters.processed(envoy, ip);
+        }
         if let Some(cfg) = &self.config.captcha {
             let _ = self.captcha.set(cfg.request(envoy, ip));
         }
@@ -733,6 +743,14 @@ mod tests {
         assert_eq!(client_ip(b"192.0.2.7, 192.0.2.2"), None);
         assert_eq!(client_ip(b"localhost:8080"), None);
         assert_eq!(client_ip(b""), None);
+    }
+
+    #[test]
+    fn only_the_challenge_page_counts_as_dropped() {
+        assert!(!counts_as_dropped(Remedy::Challenge, true));
+        assert!(counts_as_dropped(Remedy::Challenge, false));
+        assert!(counts_as_dropped(Remedy::Ban, true));
+        assert!(counts_as_dropped(Remedy::Captcha, false));
     }
 
     #[test]
