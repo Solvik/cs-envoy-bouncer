@@ -16,7 +16,8 @@ use envoy_proxy_dynamic_modules_rust_sdk::{
 };
 
 use crate::{
-    appsec, captcha,
+    appsec::{self, Outcome, Page},
+    captcha,
     config::{Action, Config, Failure, Lapi, Route, Startup},
     decisions::{live::Query, Cache, Decision},
     remediation, status,
@@ -29,6 +30,41 @@ fn client_ip(raw: &[u8]) -> Option<IpAddr> {
         .or_else(|_| source.parse::<SocketAddr>().map(|a| a.ip()))
         .ok()
         .map(|ip| ip.to_canonical())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Remedy {
+    Allow,
+    Captcha,
+    Challenge,
+    Ban,
+}
+
+fn combine(lapi: Option<Action>, appsec: &Outcome, captcha_solved: bool) -> Remedy {
+    let rank = |r| match r {
+        Remedy::Allow => 0,
+        Remedy::Captcha => 1,
+        Remedy::Challenge => 2,
+        Remedy::Ban => 3,
+    };
+    let from_action = |a| match a {
+        Action::Ban => Remedy::Ban,
+        Action::Captcha => Remedy::Captcha,
+    };
+    let lapi = lapi.map_or(Remedy::Allow, from_action);
+    let appsec = match appsec {
+        Outcome::Allow => Remedy::Allow,
+        Outcome::Act(a) => from_action(*a),
+        Outcome::Challenge(_) => Remedy::Challenge,
+    };
+    match if rank(lapi) >= rank(appsec) {
+        lapi
+    } else {
+        appsec
+    } {
+        Remedy::Captcha if captcha_solved => Remedy::Allow,
+        r => r,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +100,7 @@ pub struct Filter {
     end_seen: Cell<bool>,
     upload_complete: Cell<bool>,
     response: RefCell<appsec::Response>,
+    challenge: RefCell<Option<Page>>,
 }
 
 impl Filter {
@@ -94,6 +131,7 @@ impl Filter {
             end_seen: Cell::new(false),
             upload_complete: Cell::new(false),
             response: RefCell::default(),
+            challenge: RefCell::default(),
         }
     }
 
@@ -127,14 +165,14 @@ impl Filter {
         remediation::deny(envoy, code, details);
     }
 
-    fn decide(&self, envoy: &mut impl EnvoyHttpFilter, action: Option<Action>) {
+    fn decide(&self, envoy: &mut impl EnvoyHttpFilter, outcome: Outcome) {
         self.alarm.take();
-        let combined = match (self.lapi_action.get(), action) {
-            (Some(Action::Ban), _) | (_, Some(Action::Ban)) => Some(Action::Ban),
-            (lapi, appsec) => lapi.or(appsec),
-        };
         let solved = self.captcha.get().is_some_and(|r| r.solved);
-        if combined.is_none() || (combined == Some(Action::Captcha) && solved) {
+        let remedy = combine(self.lapi_action.get(), &outcome, solved);
+        if let Outcome::Challenge(page) = outcome {
+            *self.challenge.borrow_mut() = Some(page);
+        }
+        if remedy == Remedy::Allow {
             self.metadata(envoy, "result", "allow");
             self.state.set(State::Pass);
             if self.paused.replace(false) {
@@ -144,26 +182,32 @@ impl Filter {
         }
         self.state.set(State::Stopped);
         if let Some(ip) = self.ip.get() {
-            let origin = if self.lapi_action.get() == combined {
+            let lapi_remedy = match self.lapi_action.get() {
+                Some(Action::Ban) => Remedy::Ban,
+                Some(Action::Captcha) => Remedy::Captcha,
+                None => Remedy::Allow,
+            };
+            let origin = if lapi_remedy == remedy {
                 self.origin.get().map(AsRef::as_ref).unwrap_or("unknown")
             } else {
                 "appsec"
             };
-            let kind = if combined == Some(Action::Captcha) && self.config.captcha.is_some() {
-                "captcha"
-            } else {
-                "ban"
+            let kind = match remedy {
+                Remedy::Captcha if self.config.captcha.is_some() => "captcha",
+                Remedy::Challenge => "challenge",
+                _ => "ban",
             };
             self.counters.dropped(envoy, ip, origin, kind);
             self.metadata(envoy, "origin", origin);
             self.metadata(envoy, "result", kind);
         }
-        if let (Some(Action::Captcha), Some(cfg), Some(req)) =
-            (combined, &self.config.captcha, self.captcha.get())
-        {
-            cfg.page(envoy, req, None);
-        } else {
-            remediation::ban(envoy, &self.config.ban);
+        match (remedy, &self.config.captcha, self.captcha.get()) {
+            (Remedy::Challenge, _, _) => match self.challenge.take() {
+                Some(page) => remediation::challenge(envoy, &page),
+                None => remediation::ban(envoy, &self.config.ban),
+            },
+            (Remedy::Captcha, Some(cfg), Some(req)) => cfg.page(envoy, req, None),
+            _ => remediation::ban(envoy, &self.config.ban),
         }
     }
 
@@ -235,7 +279,7 @@ impl Filter {
                 .as_ref()
                 .is_some_and(|a| a.failure_action == Failure::Passthrough)
         {
-            self.decide(envoy, None);
+            self.decide(envoy, Outcome::Allow);
         } else {
             self.reject(envoy, 503, "crowdsec_appsec_error");
         }
@@ -367,7 +411,7 @@ impl Filter {
         // does not match the submission. It can never reach the application.
         if self.submission() {
             if self.lapi_action.get() == Some(Action::Ban) {
-                return self.decide(envoy, None);
+                return self.decide(envoy, Outcome::Allow);
             }
             self.state.set(State::CaptchaForm);
             if self.end_seen.get() {
@@ -376,10 +420,10 @@ impl Filter {
             return;
         }
         if self.lapi_action.get().is_some() && !self.appsec().is_some_and(|a| a.always_send) {
-            return self.decide(envoy, None);
+            return self.decide(envoy, Outcome::Allow);
         }
         let Some(settings) = self.appsec() else {
-            return self.decide(envoy, None);
+            return self.decide(envoy, Outcome::Allow);
         };
         // Envoy has kept any frames received during the live call. Feed that
         // prefix exactly once, ahead of future frames, without draining it.
@@ -626,22 +670,17 @@ impl<E: EnvoyHttpFilter> HttpFilter<E> for Filter {
         }
         match response.verdict(self.config.fallback_remediation) {
             Ok(outcome) => {
-                // Temporary shim: Task 2 serves real challenge pages.
-                let action = match outcome {
-                    appsec::Outcome::Allow => None,
-                    appsec::Outcome::Act(a) => Some(a),
-                    appsec::Outcome::Challenge(_) => Some(Action::Ban),
-                };
                 self.metadata(
                     envoy,
                     "appsec",
-                    match action {
-                        None => "allow",
-                        Some(Action::Captcha) => "captcha",
-                        Some(Action::Ban) => "ban",
+                    match &outcome {
+                        Outcome::Allow => "allow",
+                        Outcome::Act(Action::Captcha) => "captcha",
+                        Outcome::Act(Action::Ban) => "ban",
+                        Outcome::Challenge(_) => "challenge",
                     },
                 );
-                self.decide(envoy, action)
+                self.decide(envoy, outcome)
             }
             Err(reason) => self.failed(envoy, reason),
         }
@@ -680,5 +719,36 @@ mod tests {
         assert_eq!(client_ip(b"192.0.2.7, 192.0.2.2"), None);
         assert_eq!(client_ip(b"localhost:8080"), None);
         assert_eq!(client_ip(b""), None);
+    }
+
+    #[test]
+    fn ban_beats_challenge_and_captcha() {
+        let page = || {
+            Outcome::Challenge(Page {
+                status: 200,
+                headers: vec![],
+                body: b"x".to_vec(),
+            })
+        };
+        assert_eq!(combine(Some(Action::Ban), &page(), false), Remedy::Ban);
+        assert_eq!(combine(None, &Outcome::Act(Action::Ban), true), Remedy::Ban);
+        assert_eq!(
+            combine(Some(Action::Captcha), &page(), false),
+            Remedy::Challenge
+        );
+        assert_eq!(
+            combine(Some(Action::Captcha), &page(), true),
+            Remedy::Challenge
+        );
+        assert_eq!(combine(None, &page(), false), Remedy::Challenge);
+        assert_eq!(
+            combine(Some(Action::Captcha), &Outcome::Allow, true),
+            Remedy::Allow
+        );
+        assert_eq!(
+            combine(Some(Action::Captcha), &Outcome::Allow, false),
+            Remedy::Captcha
+        );
+        assert_eq!(combine(None, &Outcome::Allow, false), Remedy::Allow);
     }
 }

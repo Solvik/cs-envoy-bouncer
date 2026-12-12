@@ -155,13 +155,18 @@ impl Verdict {
         let mut headers = Vec::new();
         for (name, values) in self.user_headers.unwrap_or_default() {
             let name = name.to_ascii_lowercase();
-            if name.starts_with(':')
+            if name.is_empty()
+                || name.starts_with(':')
                 || matches!(
                     name.as_str(),
                     "content-length"
                         | "transfer-encoding"
                         | "connection"
                         | "keep-alive"
+                        | "proxy-connection"
+                        | "upgrade"
+                        | "te"
+                        | "trailer"
                         | "set-cookie"
                 )
             {
@@ -356,5 +361,96 @@ mod tests {
                 .as_bytes(),
         );
         assert!(matches!(r.verdict(Action::Ban), Ok(Outcome::Challenge(_))));
+    }
+
+    fn challenge_page(user: serde_json::Value) -> Result<Outcome, &'static str> {
+        let mut r = Response::default();
+        r.headers(200, true);
+        r.append(user.to_string().as_bytes());
+        r.verdict(Action::Ban)
+    }
+
+    #[test]
+    fn page_headers_are_sanitised() {
+        let Ok(Outcome::Challenge(page)) = challenge_page(serde_json::json!({
+            "action": "challenge", "http_status": 200, "user_body_content": "b",
+            "user_headers": {
+                "Set-Cookie": ["evil=1"], "Transfer-Encoding": ["chunked"],
+                "Connection": ["close"], "Keep-Alive": ["x"], "Proxy-Connection": ["x"],
+                "Upgrade": ["x"], "TE": ["x"], "Trailer": ["x"], ":x": ["x"], "": ["x"],
+                "X-Multi": ["a", "b"], "Content-Type": ["text/plain"]
+            },
+            "user_cookies": ["good=1"]
+        })) else {
+            panic!()
+        };
+        let cookies: Vec<_> = page
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "set-cookie")
+            .collect();
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0].1, b"good=1");
+        for bad in [
+            "transfer-encoding",
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "upgrade",
+            "te",
+            "trailer",
+            ":x",
+            "",
+        ] {
+            assert!(!page.headers.iter().any(|(k, _)| k == bad), "{bad}");
+        }
+        assert_eq!(
+            page.headers.iter().filter(|(k, _)| k == "x-multi").count(),
+            2
+        );
+        let types: Vec<_> = page
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "content-type")
+            .collect();
+        assert_eq!(types.len(), 1);
+        assert_eq!(types[0].1, b"text/plain");
+    }
+
+    #[test]
+    fn invalid_challenge_status_is_an_error() {
+        for status in [None, Some(99), Some(600), Some(-1)] {
+            let mut v = serde_json::json!({"action":"challenge","user_body_content":"b"});
+            if let Some(s) = status {
+                v["http_status"] = s.into();
+            }
+            assert!(challenge_page(v).is_err(), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn challenge_with_empty_body_on_200_is_a_ban() {
+        assert_eq!(
+            challenge_page(serde_json::json!({"action":"challenge","http_status":200})),
+            Ok(Outcome::Act(Action::Ban))
+        );
+    }
+
+    #[test]
+    fn verdict_size_guard_is_exact() {
+        let prefix = br#"{"action":"allow"}"#;
+        let mut exact = prefix.to_vec();
+        exact.resize(MAX_VERDICT, b' ');
+        let mut r = Response::default();
+        r.headers(200, true);
+        r.append(&exact);
+        assert!(!r.oversized);
+        assert_eq!(r.verdict(Action::Ban), Ok(Outcome::Allow));
+        let mut r = Response::default();
+        r.headers(200, true);
+        exact.push(b' ');
+        r.append(&exact);
+        assert!(r.oversized);
+        assert!(r.verdict(Action::Ban).is_err());
     }
 }
