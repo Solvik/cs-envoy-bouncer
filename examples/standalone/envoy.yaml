@@ -13,6 +13,7 @@ static_resources:
                 xff_num_trusted_hops: 0
                 normalize_path: true
                 merge_slashes: true
+                path_with_escaped_slashes_action: UNESCAPE_AND_REDIRECT
                 route_config:
                   name: routes
                   virtual_hosts:

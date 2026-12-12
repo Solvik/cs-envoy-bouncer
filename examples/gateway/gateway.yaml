@@ -69,7 +69,9 @@ spec:
       backendRefs: [{name: backend, port: 8000}]
 ---
 # Bot challenge: the filter must see the reserved prefix (appsec.internal_path) and answers it
-# itself, so the backend is never reached. Keep this route covered by the policy below.
+# itself, so the backend is not reached for paths under it. Gateway API PathPrefix also matches
+# /crowdsec-internal/challenge without the trailing slash; that path is not reserved and is
+# forwarded to the backend. Keep this route covered by the policy below.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata: {name: challenge, namespace: protected}
