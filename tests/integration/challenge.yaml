@@ -1,5 +1,6 @@
-# CrowdSec v1.8.3 silently ignores `on_challenge` (it only exists on master),
-# so the challenge is triggered from post_eval.
+# `on_challenge` hooks only run for visitors that already carry a valid
+# challenge cookie or submission (they inspect challenged visitors). A
+# challenge is triggered from post_eval with SendChallenge().
 name: integration/challenge
 post_eval:
   - filter: 'req.Header.Get("User-Agent") contains "challenge-me"'
