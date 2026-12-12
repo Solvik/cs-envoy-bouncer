@@ -11,7 +11,7 @@ pub fn deny(envoy: &mut impl EnvoyHttpFilter, status: u32, details: &str) {
     );
 }
 
-pub fn ban(envoy: &mut impl EnvoyHttpFilter, ban: &Ban) {
+pub fn ban(envoy: &mut impl EnvoyHttpFilter, ban: &Ban, status: Option<u32>) {
     if let Some(location) = &ban.redirect_location {
         envoy.send_response(
             302,
@@ -24,7 +24,7 @@ pub fn ban(envoy: &mut impl EnvoyHttpFilter, ban: &Ban) {
         );
     } else {
         envoy.send_response(
-            ban.status_code,
+            ban_code(ban, status),
             &[
                 ("content-type", b"text/html; charset=utf-8"),
                 ("cache-control", b"no-store"),
@@ -33,6 +33,10 @@ pub fn ban(envoy: &mut impl EnvoyHttpFilter, ban: &Ban) {
             Some("crowdsec_ban"),
         );
     }
+}
+
+fn ban_code(ban: &Ban, status: Option<u32>) -> u32 {
+    status.unwrap_or(ban.status_code)
 }
 
 fn challenge_headers(page: &Page) -> Vec<(&str, &[u8])> {
@@ -59,6 +63,17 @@ pub fn challenge(envoy: &mut impl EnvoyHttpFilter, page: &Page) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ban_status_falls_back_to_configured_code() {
+        let ban = Ban {
+            status_code: 403,
+            html: String::new(),
+            redirect_location: None,
+        };
+        assert_eq!(ban_code(&ban, None), 403);
+        assert_eq!(ban_code(&ban, Some(429)), 429);
+    }
 
     #[test]
     fn challenge_response_headers_are_relayed_once() {

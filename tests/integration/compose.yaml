@@ -26,6 +26,7 @@ services:
       - ./appsec.yaml:/etc/crowdsec/appsec-configs/integration.yaml:ro
       - ./challenge.yaml:/etc/crowdsec/appsec-configs/challenge.yaml:ro
       - ./rule.yaml:/etc/crowdsec/appsec-rules/marker.yaml:ro
+      - ./rule_status.yaml:/etc/crowdsec/appsec-rules/status.yaml:ro
   backend:
     image: python:3.13-alpine
     volumes:

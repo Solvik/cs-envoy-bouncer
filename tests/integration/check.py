@@ -298,6 +298,9 @@ def main(mode, *args):
         print("OK  live lookup with complete and partial bodies buffered before AppSec")
     elif mode == "appsec":
         limit()
+        status, data = request("/", b"data=crowdsec-test-429")
+        assert status == 429, (status, data[:150])
+        print("OK  AppSec ban honors the verdict http_status (429)")
         for size in (2 * MIB, 50 * MIB):
             upload(size, None, False)
             upload(size, size - MIB, True)

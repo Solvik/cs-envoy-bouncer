@@ -259,6 +259,20 @@ impl Response {
         }
     }
 
+    pub fn ban_status(&self) -> Option<u32> {
+        if self.oversized || !matches!(self.status, 200 | 403) {
+            return None;
+        }
+        let verdict = serde_json::from_slice::<Verdict>(&self.body).ok()?;
+        if verdict.action != "ban" {
+            return None;
+        }
+        verdict
+            .http_status
+            .filter(|s| (400..=599).contains(s))
+            .map(|s| s as u32)
+    }
+
     pub fn verdict(&self, fallback: Action) -> Result<Outcome, &'static str> {
         if matches!(self.status, 401 | 404 | 500..) {
             return Err("AppSec engine error");
@@ -297,6 +311,43 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ban_status_of(status: u16, body: &str) -> Option<u32> {
+        let mut r = Response::default();
+        r.headers(status, true);
+        r.append(body.as_bytes());
+        r.ban_status()
+    }
+
+    #[test]
+    fn appsec_ban_status_bounds() {
+        assert_eq!(
+            ban_status_of(403, r#"{"action":"ban","http_status":429}"#),
+            Some(429)
+        );
+        assert_eq!(
+            ban_status_of(403, r#"{"action":"ban","http_status":400}"#),
+            Some(400)
+        );
+        assert_eq!(
+            ban_status_of(403, r#"{"action":"ban","http_status":599}"#),
+            Some(599)
+        );
+        for v in ["200", "302", "0", "600", "-1", "4294967729"] {
+            let body = format!(r#"{{"action":"ban","http_status":{v}}}"#);
+            assert_eq!(ban_status_of(403, &body), None, "{v}");
+        }
+        assert_eq!(ban_status_of(403, r#"{"action":"ban"}"#), None);
+        assert_eq!(
+            ban_status_of(403, r#"{"action":"captcha","http_status":429}"#),
+            None
+        );
+        assert_eq!(
+            ban_status_of(200, r#"{"action":"allow","http_status":429}"#),
+            None
+        );
+        assert_eq!(ban_status_of(403, "not json"), None);
+    }
 
     #[test]
     fn only_a_complete_explicit_allow_can_pass() {

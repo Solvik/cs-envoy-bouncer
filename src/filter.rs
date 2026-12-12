@@ -46,6 +46,14 @@ fn counts_as_dropped(remedy: Remedy, internal: bool) -> bool {
     !(remedy == Remedy::Challenge && internal)
 }
 
+// The AppSec status applies only when the LAPI did not itself ban.
+fn ban_status(lapi: Option<Action>, appsec_status: Option<u32>) -> Option<u32> {
+    match lapi {
+        Some(Action::Ban) => None,
+        _ => appsec_status,
+    }
+}
+
 fn combine(lapi: Option<Action>, appsec: &Outcome, captcha_solved: bool) -> Remedy {
     let rank = |r| match r {
         Remedy::Allow => 0,
@@ -107,6 +115,7 @@ pub struct Filter {
     end_seen: Cell<bool>,
     upload_complete: Cell<bool>,
     response: RefCell<appsec::Response>,
+    appsec_ban_status: Cell<Option<u32>>,
     challenge: RefCell<Option<Page>>,
 }
 
@@ -139,6 +148,7 @@ impl Filter {
             end_seen: Cell::new(false),
             upload_complete: Cell::new(false),
             response: RefCell::default(),
+            appsec_ban_status: Cell::new(None),
             challenge: RefCell::default(),
         }
     }
@@ -217,13 +227,14 @@ impl Filter {
             self.metadata(envoy, "origin", origin);
             self.metadata(envoy, "result", kind);
         }
+        let status = ban_status(self.lapi_action.get(), self.appsec_ban_status.get());
         match (remedy, &self.config.captcha, self.captcha.get()) {
             (Remedy::Challenge, _, _) => match self.challenge.take() {
                 Some(page) => remediation::challenge(envoy, &page),
-                None => remediation::ban(envoy, &self.config.ban),
+                None => remediation::ban(envoy, &self.config.ban, status),
             },
             (Remedy::Captcha, Some(cfg), Some(req)) => cfg.page(envoy, req, None),
-            _ => remediation::ban(envoy, &self.config.ban),
+            _ => remediation::ban(envoy, &self.config.ban, status),
         }
     }
 
@@ -696,6 +707,7 @@ impl<E: EnvoyHttpFilter> HttpFilter<E> for Filter {
         if response.premature {
             return self.reject(envoy, 503, "crowdsec_premature_verdict");
         }
+        self.appsec_ban_status.set(response.ban_status());
         match response.verdict(self.config.fallback_remediation) {
             Ok(outcome) => {
                 self.metadata(
@@ -755,6 +767,14 @@ mod tests {
         assert!(counts_as_dropped(Remedy::Challenge, false));
         assert!(counts_as_dropped(Remedy::Ban, true));
         assert!(counts_as_dropped(Remedy::Captcha, false));
+    }
+
+    #[test]
+    fn lapi_ban_keeps_configured_status() {
+        assert_eq!(ban_status(Some(Action::Ban), Some(429)), None);
+        assert_eq!(ban_status(None, Some(429)), Some(429));
+        assert_eq!(ban_status(Some(Action::Captcha), Some(429)), Some(429));
+        assert_eq!(ban_status(None, None), None);
     }
 
     #[test]

@@ -1,0 +1,17 @@
+name: integration/status
+description: Detect the integration test marker that asks for a custom ban status
+rules:
+  - zones:
+      - RAW_BODY
+      - BODY_ARGS
+    match:
+      type: contains
+      value: "crowdsec-test-429"
+labels:
+  type: exploit
+  service: http
+  confidence: 3
+  spoofable: 0
+  behavior: "http:exploit"
+  label: "Integration status marker"
+  classification: []
