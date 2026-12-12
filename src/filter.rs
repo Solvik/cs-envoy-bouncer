@@ -12,7 +12,7 @@ use envoy_proxy_dynamic_modules_rust_sdk::{
         envoy_dynamic_module_type_on_http_filter_request_headers_status as Headers,
         envoy_dynamic_module_type_on_http_filter_request_trailers_status as Trailers,
     },
-    envoy_log_warn, EnvoyBuffer, EnvoyHttpFilter, HttpFilter,
+    envoy_log_debug, envoy_log_warn, EnvoyBuffer, EnvoyHttpFilter, HttpFilter,
 };
 
 use crate::{
@@ -86,6 +86,7 @@ pub struct Filter {
     origin: OnceCell<Arc<str>>,
     state: Cell<State>,
     inspect: Cell<bool>,
+    internal: Cell<bool>,
     startup_deadline: OnceCell<Instant>,
     alarm: RefCell<Option<crate::deadlines::Alarm>>,
     captcha: OnceCell<captcha::Request>,
@@ -117,6 +118,7 @@ impl Filter {
             origin: OnceCell::new(),
             state: Cell::new(State::Pass),
             inspect: Cell::new(false),
+            internal: Cell::new(false),
             startup_deadline: OnceCell::new(),
             alarm: RefCell::default(),
             captcha: OnceCell::new(),
@@ -171,6 +173,12 @@ impl Filter {
         let remedy = combine(self.lapi_action.get(), &outcome, solved);
         if let Outcome::Challenge(page) = outcome {
             *self.challenge.borrow_mut() = Some(page);
+        }
+        if remedy == Remedy::Allow && self.internal.get() {
+            envoy_log_debug!("crowdsec: internal challenge path allowed, answering 404");
+            self.state.set(State::Stopped);
+            self.reject(envoy, 404, "crowdsec_challenge_not_found");
+            return;
         }
         if remedy == Remedy::Allow {
             self.metadata(envoy, "result", "allow");
@@ -486,14 +494,20 @@ impl<E: EnvoyHttpFilter> HttpFilter<E> for Filter {
             .and_then(|c| c.downcast_ref::<Route>())
             .copied()
             .unwrap_or_default();
-        let lookup = route.lapi && self.config.lapi.is_some();
+        let path = envoy.get_request_header_value(":path");
+        let internal = path
+            .as_ref()
+            .is_some_and(|p| self.config.internal(p.as_slice()));
+        self.internal.set(internal);
+        let lookup = route.enabled && route.lapi && self.config.lapi.is_some();
         self.inspect
-            .set(route.appsec && self.config.appsec.is_some());
-        if !route.enabled
-            || (!lookup && !self.inspect.get())
-            || envoy
-                .get_request_header_value(":path")
-                .is_some_and(|p| self.config.excluded(p.as_slice()))
+            .set(internal || (route.appsec && self.config.appsec.is_some()));
+        if !internal
+            && (!route.enabled
+                || (!lookup && !self.inspect.get())
+                || path
+                    .as_ref()
+                    .is_some_and(|p| self.config.excluded(p.as_slice())))
         {
             return Headers::Continue;
         }

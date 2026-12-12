@@ -142,6 +142,7 @@ impl Backend {
 
 pub struct AppSec {
     pub path: String,
+    pub internal_path: String,
     pub backend: Backend,
     pub key: Arc<str>,
     pub max_body_bytes: u64,
@@ -209,6 +210,7 @@ struct RawLapi {
 #[serde(deny_unknown_fields)]
 struct RawAppSec {
     path: Option<String>,
+    internal_path: Option<String>,
     cluster: Option<String>,
     backend_alias: Option<String>,
     api_key: Option<String>,
@@ -358,8 +360,15 @@ impl RawAppSec {
         if self.send_timeout_ms == Some(0) || self.process_timeout_ms == Some(0) {
             return Err("AppSec phase timeouts must be positive".into());
         }
+        let internal_path = self
+            .internal_path
+            .unwrap_or_else(|| "/crowdsec-internal/challenge/".into());
+        if !internal_path.starts_with('/') || !internal_path.ends_with('/') {
+            return Err("appsec.internal_path must start and end with '/'".into());
+        }
         Ok(AppSec {
             path,
+            internal_path,
             backend,
             key: key("appsec", self.api_key, self.api_key_file, lapi)?,
             max_body_bytes: limit.into(),
@@ -429,6 +438,13 @@ impl Config {
         })
     }
 
+    pub fn internal(&self, uri: &[u8]) -> bool {
+        let path = uri.split(|&b| b == b'?').next().unwrap_or_default();
+        self.appsec
+            .as_ref()
+            .is_some_and(|a| path.starts_with(a.internal_path.as_bytes()))
+    }
+
     pub fn excluded(&self, uri: &[u8]) -> bool {
         let path = uri.split(|&b| b == b'?').next().unwrap_or_default();
         self.excluded_locations.iter().any(|s| s.as_bytes() == path)
@@ -438,6 +454,21 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_path_prefix_matching() {
+        let c = Config::parse(br#"{"appsec":{"cluster":"a","api_key":"k"}}"#).unwrap();
+        assert!(c.internal(b"/crowdsec-internal/challenge/challenge.js?v=3"));
+        assert!(c.internal(b"/crowdsec-internal/challenge/submit"));
+        assert!(!c.internal(b"/crowdsec-internal/challengeX"));
+        assert!(!c.internal(b"/app/crowdsec-internal/challenge/x"));
+        let lapi_only = Config::parse(br#"{"lapi":{"cluster":"l","api_key":"k"}}"#).unwrap();
+        assert!(!lapi_only.internal(b"/crowdsec-internal/challenge/submit"));
+        assert!(Config::parse(
+            br#"{"appsec":{"cluster":"a","api_key":"k","internal_path":"nope"}}"#
+        )
+        .is_err());
+    }
 
     #[test]
     fn sensible_defaults_and_shared_key() {
