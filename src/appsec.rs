@@ -142,6 +142,46 @@ pub enum Outcome {
     Challenge(Page),
 }
 
+// Same limits as the Apache bouncer (crowdsec_verdict.h).
+const MAX_PAGE_HEADERS: usize = 32;
+const MAX_PAGE_HEADER_VALUES: usize = 8;
+const MAX_PAGE_COOKIES: usize = 8;
+const MAX_PAGE_VALUE: usize = 4096;
+
+// RFC 9110 token.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+// Envoy release builds do not check what we pass to send_response, and its
+// HTTP/1 codec writes it verbatim: a CR or LF here would split the response.
+fn valid_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_PAGE_VALUE
+        && value
+            .bytes()
+            .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+}
+
+fn dropped_header(name: &str) -> bool {
+    matches!(
+        name,
+        "content-length"
+            | "content-encoding"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "upgrade"
+            | "te"
+            | "trailer"
+            | "set-cookie"
+    )
+}
+
 impl Verdict {
     fn page(self) -> Result<Outcome, &'static str> {
         let body = self.user_body_content.unwrap_or_default();
@@ -152,31 +192,43 @@ impl Verdict {
             .http_status
             .filter(|s| (100..=599).contains(s))
             .ok_or("invalid challenge status")? as u32;
-        let mut headers = Vec::new();
-        for (name, values) in self.user_headers.unwrap_or_default() {
+        let user_headers = self.user_headers.unwrap_or_default();
+        if user_headers.len() > MAX_PAGE_HEADERS {
+            return Err("too many challenge headers");
+        }
+        // Sorted so that case-duplicate names merge in a stable order.
+        let mut user_headers: Vec<_> = user_headers.into_iter().collect();
+        user_headers.sort();
+        let mut merged: Vec<(String, Vec<String>)> = Vec::new();
+        for (name, values) in user_headers {
+            if !valid_name(&name) {
+                return Err("invalid challenge header name");
+            }
             let name = name.to_ascii_lowercase();
-            if name.is_empty()
-                || name.starts_with(':')
-                || matches!(
-                    name.as_str(),
-                    "content-length"
-                        | "transfer-encoding"
-                        | "connection"
-                        | "keep-alive"
-                        | "proxy-connection"
-                        | "upgrade"
-                        | "te"
-                        | "trailer"
-                        | "set-cookie"
-                )
-            {
+            if dropped_header(&name) {
                 continue;
+            }
+            if !values.iter().all(|v| valid_value(v)) {
+                return Err("invalid challenge header value");
+            }
+            match merged.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, existing)) => existing.extend(values),
+                None => merged.push((name, values)),
+            }
+        }
+        let mut headers = Vec::new();
+        for (name, values) in merged {
+            if values.len() > MAX_PAGE_HEADER_VALUES {
+                return Err("too many challenge header values");
             }
             headers.extend(values.into_iter().map(|v| (name.clone(), v.into_bytes())));
         }
+        let cookies = self.user_cookies.unwrap_or_default();
+        if cookies.len() > MAX_PAGE_COOKIES || !cookies.iter().all(|c| valid_value(c)) {
+            return Err("invalid challenge cookies");
+        }
         headers.extend(
-            self.user_cookies
-                .unwrap_or_default()
+            cookies
                 .into_iter()
                 .map(|c| ("set-cookie".to_string(), c.into_bytes())),
         );
@@ -226,13 +278,18 @@ impl Response {
         if !matches!(self.status, 200 | 403) {
             return Err("invalid or premature AppSec response");
         }
-        match verdict.action.as_str() {
+        let outcome = match verdict.action.as_str() {
             "allow" if self.status == 200 => Ok(Outcome::Allow),
             "allow" | "ban" => Ok(Outcome::Act(Action::Ban)),
             "captcha" => Ok(Outcome::Act(Action::Captcha)),
             "challenge" => verdict.page(),
             "" => Err("invalid or premature AppSec response"),
             _ => Ok(Outcome::Act(fallback)),
+        };
+        // An unreadable 403 is a ban, never a failure that could pass.
+        match outcome {
+            Err(_) if self.status == 403 => Ok(Outcome::Act(Action::Ban)),
+            outcome => outcome,
         }
     }
 }
@@ -377,7 +434,7 @@ mod tests {
             "user_headers": {
                 "Set-Cookie": ["evil=1"], "Transfer-Encoding": ["chunked"],
                 "Connection": ["close"], "Keep-Alive": ["x"], "Proxy-Connection": ["x"],
-                "Upgrade": ["x"], "TE": ["x"], "Trailer": ["x"], ":x": ["x"], "": ["x"],
+                "Upgrade": ["x"], "TE": ["x"], "Trailer": ["x"],
                 "X-Multi": ["a", "b"], "Content-Type": ["text/plain"]
             },
             "user_cookies": ["good=1"]
@@ -399,8 +456,6 @@ mod tests {
             "upgrade",
             "te",
             "trailer",
-            ":x",
-            "",
         ] {
             assert!(!page.headers.iter().any(|(k, _)| k == bad), "{bad}");
         }
@@ -434,6 +489,141 @@ mod tests {
             challenge_page(serde_json::json!({"action":"challenge","http_status":200})),
             Ok(Outcome::Act(Action::Ban))
         );
+    }
+
+    fn verdict_403(user: serde_json::Value) -> Result<Outcome, &'static str> {
+        let mut r = Response::default();
+        r.headers(403, true);
+        r.append(user.to_string().as_bytes());
+        r.verdict(Action::Captcha)
+    }
+
+    #[test]
+    fn unusable_403_verdict_is_a_ban() {
+        let bad_header = serde_json::json!({
+            "action": "challenge", "http_status": 200, "user_body_content": "b",
+            "user_headers": {"X-A": ["a\r\nSet-Cookie: x"]}
+        });
+        for v in [
+            serde_json::json!({"action": ""}),
+            serde_json::json!({"action": "challenge", "user_body_content": "b"}),
+            serde_json::json!({"action": "challenge", "http_status": 99, "user_body_content": "b"}),
+            bad_header.clone(),
+        ] {
+            assert_eq!(verdict_403(v.clone()), Ok(Outcome::Act(Action::Ban)), "{v}");
+        }
+        assert!(challenge_page(serde_json::json!({"action": ""})).is_err());
+        assert!(challenge_page(bad_header).is_err());
+    }
+
+    fn page_with(
+        headers: serde_json::Value,
+        cookies: serde_json::Value,
+    ) -> Result<Outcome, &'static str> {
+        challenge_page(serde_json::json!({
+            "action": "challenge", "http_status": 200, "user_body_content": "b",
+            "user_headers": headers, "user_cookies": cookies
+        }))
+    }
+
+    #[test]
+    fn invalid_page_headers_make_the_verdict_unusable() {
+        let none = serde_json::json!([]);
+        for headers in [
+            serde_json::json!({"X-A": ["a\r\nSet-Cookie: x"]}),
+            serde_json::json!({"X-A": ["a\nb"]}),
+            serde_json::json!({"X-A": ["a\u{0}b"]}),
+            serde_json::json!({"X-A": ["a\u{1}b"]}),
+            serde_json::json!({"X-A": ["a\u{7f}b"]}),
+            serde_json::json!({"X-A": [""]}),
+            serde_json::json!({"X-A": ["x".repeat(4097)]}),
+            serde_json::json!({"Bad Name": ["x"]}),
+            serde_json::json!({"Bad:Name": ["x"]}),
+            serde_json::json!({":x": ["x"]}),
+            serde_json::json!({"": ["x"]}),
+            serde_json::json!({"X-\u{e9}": ["x"]}),
+            serde_json::json!({"X-A": vec!["v"; 9]}),
+            serde_json::json!({"X-A": vec!["v"; 5], "x-a": vec!["v"; 4]}),
+            serde_json::Value::Object(
+                (0..33)
+                    .map(|i| (format!("x-{i}"), serde_json::json!(["v"])))
+                    .collect(),
+            ),
+        ] {
+            assert!(
+                page_with(headers.clone(), none.clone()).is_err(),
+                "{headers}"
+            );
+        }
+        for cookies in [
+            serde_json::json!(["a=1\nb=2"]),
+            serde_json::json!(["a=1\r"]),
+            serde_json::json!([""]),
+            serde_json::json!(["x".repeat(4097)]),
+            serde_json::json!(vec!["a=1"; 9]),
+        ] {
+            assert!(
+                page_with(serde_json::json!({}), cookies.clone()).is_err(),
+                "{cookies}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_header_limits_are_inclusive() {
+        let names: serde_json::Map<_, _> = (0..32)
+            .map(|i| (format!("x-{i}"), serde_json::json!(vec!["v\tw"; 8])))
+            .collect();
+        let Ok(Outcome::Challenge(page)) = page_with(
+            serde_json::Value::Object(names),
+            serde_json::json!(vec!["x".repeat(4096); 8]),
+        ) else {
+            panic!()
+        };
+        assert_eq!(
+            page.headers
+                .iter()
+                .filter(|(k, _)| k == "set-cookie")
+                .count(),
+            8
+        );
+        assert_eq!(page.headers.iter().filter(|(k, _)| k == "x-0").count(), 8);
+        assert!(page_with(serde_json::json!({"x": ["\u{e9}"]}), serde_json::json!([])).is_ok());
+    }
+
+    #[test]
+    fn case_duplicate_names_are_one_name() {
+        let Ok(Outcome::Challenge(page)) = page_with(
+            serde_json::json!({"Content-Type": ["text/plain"], "content-type": ["text/plain"]}),
+            serde_json::json!([]),
+        ) else {
+            panic!()
+        };
+        let types: Vec<_> = page
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .collect();
+        assert!(types
+            .iter()
+            .all(|(k, v)| k == "content-type" && v == b"text/plain"));
+        assert!(!types.iter().any(|(_, v)| v.starts_with(b"text/html")));
+        assert!(page_with(
+            serde_json::json!({"Content-Type": vec!["a"; 4], "content-type": vec!["a"; 4]}),
+            serde_json::json!([]),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn content_encoding_is_dropped() {
+        let Ok(Outcome::Challenge(page)) = page_with(
+            serde_json::json!({"Content-Encoding": ["gzip"]}),
+            serde_json::json!([]),
+        ) else {
+            panic!()
+        };
+        assert!(!page.headers.iter().any(|(k, _)| k == "content-encoding"));
     }
 
     #[test]

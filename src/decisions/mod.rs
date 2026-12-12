@@ -181,6 +181,8 @@ impl Record {
         let action = match self.kind.as_deref().ok_or("missing type")? {
             "ban" => Some(Action::Ban),
             "captcha" => Some(Action::Captcha),
+            // A LAPI challenge has no page to relay.
+            "challenge" => Some(Action::Ban),
             _ => None,
         };
         Ok(Some(Decision {
@@ -288,6 +290,29 @@ mod bench {
         assert!(before.lookup(a.addr(), now).is_some());
         assert!(next.lookup(a.addr(), now).is_none());
         assert_eq!(next.next_expiry, Some(now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn lapi_challenge_is_a_ban_and_unknown_types_use_the_fallback() {
+        let record = |kind: &str| Record {
+            id: 1,
+            scope: "Ip".into(),
+            value: "192.0.2.1".into(),
+            kind: Some(kind.into()),
+            duration: Some("1h".into()),
+            origin: None,
+            scenario: None,
+        };
+        let action = |kind| {
+            record(kind)
+                .decision(Instant::now())
+                .unwrap()
+                .unwrap()
+                .action
+        };
+        assert_eq!(action("challenge"), Some(Action::Ban));
+        assert_eq!(action("captcha"), Some(Action::Captcha));
+        assert_eq!(action("custom"), None);
     }
 
     // Keep an Arc to the published snapshot, as the real cache does.
