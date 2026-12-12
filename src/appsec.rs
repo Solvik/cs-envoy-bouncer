@@ -158,7 +158,11 @@ impl Verdict {
             if name.starts_with(':')
                 || matches!(
                     name.as_str(),
-                    "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "set-cookie"
+                    "content-length"
+                        | "transfer-encoding"
+                        | "connection"
+                        | "keep-alive"
+                        | "set-cookie"
                 )
             {
                 continue;
@@ -292,13 +296,25 @@ mod tests {
                 "user_headers": {"Content-Security-Policy": ["default-src 'self'"], "Content-Length": ["9"]},
                 "user_cookies": ["a=1; Path=/", "b=2; Path=/"]
             }).to_string().as_bytes());
-            let Ok(Outcome::Challenge(page)) = r.verdict(Action::Ban) else { panic!() };
+            let Ok(Outcome::Challenge(page)) = r.verdict(Action::Ban) else {
+                panic!()
+            };
             assert_eq!(page.status, 200);
             assert_eq!(page.body, b"<html>c</html>");
-            let cookies: Vec<_> = page.headers.iter().filter(|(k, _)| k == "set-cookie").collect();
+            let cookies: Vec<_> = page
+                .headers
+                .iter()
+                .filter(|(k, _)| k == "set-cookie")
+                .collect();
             assert_eq!(cookies.len(), 2);
-            assert!(page.headers.iter().any(|(k, v)| k == "content-security-policy" && v == b"default-src 'self'"));
-            assert!(page.headers.iter().any(|(k, v)| k == "content-type" && v == b"text/html; charset=utf-8"));
+            assert!(page
+                .headers
+                .iter()
+                .any(|(k, v)| k == "content-security-policy" && v == b"default-src 'self'"));
+            assert!(page
+                .headers
+                .iter()
+                .any(|(k, v)| k == "content-type" && v == b"text/html; charset=utf-8"));
             assert!(!page.headers.iter().any(|(k, _)| k == "content-length"));
         }
     }
@@ -334,7 +350,11 @@ mod tests {
         let body = "x".repeat(1_900_000);
         let mut r = Response::default();
         r.headers(200, true);
-        r.append(serde_json::json!({"action":"challenge","http_status":200,"user_body_content":body}).to_string().as_bytes());
+        r.append(
+            serde_json::json!({"action":"challenge","http_status":200,"user_body_content":body})
+                .to_string()
+                .as_bytes(),
+        );
         assert!(matches!(r.verdict(Action::Ban), Ok(Outcome::Challenge(_))));
     }
 }
