@@ -12,8 +12,8 @@ use envoy_proxy_dynamic_modules_rust_sdk::{
     abi::envoy_dynamic_module_type_http_callout_init_result as Init, EnvoyBuffer, EnvoyHttpFilter,
 };
 
-use super::{network, Decision, Record};
-use crate::config::{Backend, Expiration, Live};
+use super::{network, severity, Decision, Record};
+use crate::config::{Action, Backend, Expiration, Live};
 
 const SLOTS: usize = 16_384;
 static CACHES: Mutex<Vec<Weak<LiveCache>>> = Mutex::new(Vec::new());
@@ -166,9 +166,10 @@ impl Query {
         self,
         settings: &Live,
         chunks: &[EnvoyBuffer],
+        fallback: Action,
     ) -> Result<Option<Decision>, &'static str> {
         let body = crate::callout_body(chunks, 1024 * 1024)?;
-        let decision = parse(&body, self.ip, self.started, Instant::now())?;
+        let decision = parse(&body, self.ip, self.started, Instant::now(), fallback)?;
         if !settings.expiration.ttl(decision.is_some()).is_zero() {
             settings.cache.store(self, decision.clone());
         }
@@ -181,11 +182,14 @@ fn parse(
     ip: IpAddr,
     started: Instant,
     now: Instant,
+    fallback: Action,
 ) -> Result<Option<Decision>, &'static str> {
     let records: Option<Vec<Record>> =
         serde_json::from_slice(body).map_err(|_| "invalid live response")?;
-    // In live mode nginx uses response order, even when a range appears
-    // before an exact IP. Ignore decisions that expired during the call.
+    // The most severe decision wins; ties keep response order, as nginx does,
+    // even when a range appears before an exact IP. Ignore decisions that
+    // expired during the call.
+    let mut best: Option<(u8, Decision)> = None;
     for record in records.into_iter().flatten() {
         if !(record.scope.eq_ignore_ascii_case("ip") || record.scope.eq_ignore_ascii_case("range"))
             || !network(&record.value)?.contains(&ip)
@@ -193,16 +197,19 @@ fn parse(
             return Err("unrelated live decision");
         }
         if let Some(d) = record.decision(started)?.filter(|d| d.until > now) {
-            return Ok(Some(d));
+            let rank = severity(d.action, fallback);
+            if best.as_ref().is_none_or(|(b, _)| rank > *b) {
+                best = Some((rank, d));
+            }
         }
     }
-    Ok(None)
+    Ok(best.map(|(_, d)| d))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Action, Config, Lapi};
+    use crate::config::{Config, Lapi};
     use std::time::Duration;
 
     fn query() -> Query {
@@ -226,22 +233,60 @@ mod tests {
         {"scope":"Ip","value":"2001:db8::17","type":"ban","id":8,"duration":"1h"}
     ]"#;
 
+    // A short ban listed first, then a long captcha: the ban wins until it
+    // expires, then the captcha applies.
+    const SHORT_BAN: &[u8] = br#"[
+        {"scope":"Range","value":"2001:db8::/32","type":"ban","id":7,"duration":"3s","origin":"CAPI"},
+        {"scope":"Ip","value":"2001:db8::17","type":"captcha","id":8,"duration":"1h"}
+    ]"#;
+
     #[test]
-    fn first_matching_record_wins_until_its_own_expiration() {
+    fn most_severe_active_record_wins_until_its_own_expiration() {
         let q = query();
         let at = |seconds| {
             parse(
-                DATA,
+                SHORT_BAN,
                 q.ip,
                 q.started,
                 q.started + Duration::from_secs(seconds),
+                Action::Ban,
             )
             .unwrap()
             .unwrap()
         };
-        assert_eq!(at(0).action, Some(Action::Captcha));
-        assert_eq!(at(3).action, Some(Action::Ban));
-        assert!(parse(DATA, "192.0.2.1".parse().unwrap(), q.started, q.started).is_err());
+        assert_eq!((at(0).id, at(0).action), (7, Some(Action::Ban)));
+        assert_eq!((at(3).id, at(3).action), (8, Some(Action::Captcha)));
+        assert!(parse(
+            SHORT_BAN,
+            "192.0.2.1".parse().unwrap(),
+            q.started,
+            q.started,
+            Action::Ban
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn live_prefers_ban_over_earlier_captcha() {
+        let q = query();
+        let d = parse(DATA, q.ip, q.started, q.started, Action::Captcha)
+            .unwrap()
+            .unwrap();
+        assert_eq!((d.id, d.action), (8, Some(Action::Ban)));
+        // An unknown type ranks as the fallback; ties keep response order.
+        let body = br#"[
+            {"scope":"Ip","value":"2001:db8::17","type":"captcha","id":1,"duration":"1h"},
+            {"scope":"Ip","value":"2001:db8::17","type":"custom","id":2,"duration":"1h"},
+            {"scope":"Ip","value":"2001:db8::17","type":"captcha","id":3,"duration":"1h"}
+        ]"#;
+        let pick = |fallback| {
+            parse(body, q.ip, q.started, q.started, fallback)
+                .unwrap()
+                .unwrap()
+                .id
+        };
+        assert_eq!(pick(Action::Captcha), 1);
+        assert_eq!(pick(Action::Ban), 2);
     }
 
     #[test]
@@ -259,7 +304,14 @@ mod tests {
         assert!(matches!(current.cached(&config), Some(None)));
         current.started += Duration::from_secs(1);
         assert!(current.cached(&config).is_none());
-        let d = parse(DATA, current.ip, current.started, current.started).unwrap();
+        let d = parse(
+            SHORT_BAN,
+            current.ip,
+            current.started,
+            current.started,
+            Action::Ban,
+        )
+        .unwrap();
         cache.store(current.clone(), d);
         cache.store(stale, None);
         current.started += Duration::from_secs(2);
@@ -267,10 +319,11 @@ mod tests {
         current.started += Duration::from_secs(1);
         assert!(current.cached(&config).is_none());
         let long = parse(
-            DATA,
+            SHORT_BAN,
             current.ip,
             current.started - Duration::from_secs(4),
             current.started,
+            Action::Ban,
         )
         .unwrap();
         cache.store(current.clone(), long);
@@ -286,7 +339,7 @@ mod tests {
         for empty in [b"null".as_slice(), b"[]"] {
             assert!(q
                 .clone()
-                .finish(&config, &[EnvoyBuffer::new(empty)])
+                .finish(&config, &[EnvoyBuffer::new(empty)], Action::Ban)
                 .unwrap()
                 .is_none());
             assert!(q.cached(&config).is_none());
@@ -294,7 +347,7 @@ mod tests {
         for invalid in [b"".as_slice(), b"[", b"{}", b"null true", b"[{}]"] {
             assert!(q
                 .clone()
-                .finish(&config, &[EnvoyBuffer::new(invalid)])
+                .finish(&config, &[EnvoyBuffer::new(invalid)], Action::Ban)
                 .is_err());
         }
     }
@@ -310,6 +363,7 @@ mod tests {
             .finish(
                 &settings,
                 &[EnvoyBuffer::new(&DATA[..21]), EnvoyBuffer::new(&DATA[21..])],
+                Action::Ban,
             )
             .unwrap();
         assert!(different.get(&q, settings.expiration).is_none());
@@ -318,6 +372,6 @@ mod tests {
             ..q.clone()
         };
         assert!(other_route.cached(&settings).is_none());
-        assert_eq!(q.cached(&settings).flatten().unwrap().id, 7);
+        assert_eq!(q.cached(&settings).flatten().unwrap().id, 8);
     }
 }

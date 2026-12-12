@@ -140,8 +140,9 @@ mod tests {
     fn fragmented_json_and_longest_prefix() {
         let now = Instant::now();
         let snapshot = decode(INPUT, now).unwrap().apply(None, now);
-        let lookup = |ip: &str| snapshot.lookup(ip.parse().unwrap(), now);
-        assert_eq!(lookup("192.0.2.7").unwrap().action, Some(Action::Captcha));
+        let lookup = |ip: &str| snapshot.lookup(ip.parse().unwrap(), now, Action::Ban);
+        // The /24 ban outranks the /32 captcha.
+        assert_eq!(lookup("192.0.2.7").unwrap().action, Some(Action::Ban));
         assert_eq!(&*lookup("192.0.2.9").unwrap().origin, "CAPI");
         assert_eq!(lookup("2001:db8::1").unwrap().id, 3);
         assert_eq!(lookup("203.0.113.1").unwrap().action, None);
@@ -150,7 +151,7 @@ mod tests {
         let later = now + Duration::from_secs(3);
         assert_eq!(
             snapshot
-                .lookup("192.0.2.7".parse().unwrap(), later)
+                .lookup("192.0.2.7".parse().unwrap(), later, Action::Ban)
                 .unwrap()
                 .id,
             1
@@ -164,15 +165,23 @@ mod tests {
         let old = decode(INPUT, now).unwrap().apply(None, now);
         let new = decode(r#"{"new":[{"id":5,"scope":"Ip","value":"192.0.2.7","type":"ban","duration":"1m"}],"deleted":[]}"#, now)
             .unwrap().apply(Some(old.clone()), now);
-        assert_eq!(old.lookup(ip, now).unwrap().id, 2);
-        assert_eq!(new.lookup(ip, now).unwrap().id, 5);
+        // The /24 ban (id 1) outranks the /32 captcha (id 2).
+        assert_eq!(old.lookup(ip, now, Action::Ban).unwrap().id, 1);
+        assert_eq!(new.lookup(ip, now, Action::Ban).unwrap().id, 5);
         let deleted = decode(
             r#"{"deleted":[{"id":5,"scope":"ip","value":"192.0.2.7/32"}],"new":null}"#,
             now,
         )
         .unwrap()
         .apply(Some(new), now);
-        assert_eq!(deleted.lookup(ip, now).unwrap().id, 2);
+        assert_eq!(deleted.lookup(ip, now, Action::Ban).unwrap().id, 1);
+        let unbanned = decode(
+            r#"{"deleted":[{"id":1,"scope":"range","value":"192.0.2.0/24"}],"new":null}"#,
+            now,
+        )
+        .unwrap()
+        .apply(Some(deleted.clone()), now);
+        assert_eq!(unbanned.lookup(ip, now, Action::Ban).unwrap().id, 2);
         let empty = decode(r#"{"new":null,"deleted":null}"#, now)
             .unwrap()
             .apply(Some(deleted.clone()), now);
@@ -188,11 +197,11 @@ mod tests {
         ]}"#;
         let cache = decode(data, now).unwrap().apply(None, now);
         let ip = "198.51.100.1".parse().unwrap();
-        assert_eq!(cache.lookup(ip, now).unwrap().id, 8);
+        assert_eq!(cache.lookup(ip, now, Action::Ban).unwrap().id, 8);
         let later = now + Duration::from_micros(500);
         let pruned = Delta::default().apply(Some(cache), later);
         assert!(pruned.prefixes.iter().all(|p| p.is_empty()));
-        assert!(pruned.lookup(ip, later).is_none());
+        assert!(pruned.lookup(ip, later, Action::Ban).is_none());
     }
 
     #[test]
@@ -215,7 +224,7 @@ mod tests {
         let snapshot = decoder.finish().unwrap().apply(None, now);
         assert_eq!(
             snapshot
-                .lookup("10.1.46.223".parse().unwrap(), now)
+                .lookup("10.1.46.223".parse().unwrap(), now, Action::Ban)
                 .unwrap()
                 .id,
             11999

@@ -374,7 +374,7 @@ impl Filter {
                     .cache
                     .as_ref()
                     .ok_or(())
-                    .and_then(|c| c.lookup(ip, settings))
+                    .and_then(|c| c.lookup(ip, settings, self.config.fallback_remediation))
                 {
                     Ok(decision) => self.after_lapi(envoy, ip, decision),
                     Err(()) => self.reject(envoy, 503, "crowdsec_lapi_unavailable"),
@@ -654,7 +654,11 @@ impl<E: EnvoyHttpFilter> HttpFilter<E> for Filter {
         if result != Callout::Success || headers.map(status) != Some(200) {
             return self.live_failure(envoy, ip, "unsuccessful LAPI response");
         }
-        match query.finish(settings, body.unwrap_or_default()) {
+        match query.finish(
+            settings,
+            body.unwrap_or_default(),
+            self.config.fallback_remediation,
+        ) {
             Ok(decision) => self.after_lapi(envoy, ip, decision),
             Err(reason) => self.live_failure(envoy, ip, reason),
         }

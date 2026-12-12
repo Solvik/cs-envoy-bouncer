@@ -68,20 +68,41 @@ fn earliest(current: Option<Instant>, when: Instant) -> Option<Instant> {
     Some(current.map_or(when, |t| t.min(when)))
 }
 
+const BAN: u8 = 2;
+
+// Ban outranks captcha. An unknown type ranks as the fallback remediation.
+fn severity(action: Option<Action>, fallback: Action) -> u8 {
+    match action.unwrap_or(fallback) {
+        Action::Ban => BAN,
+        Action::Captcha => 1,
+    }
+}
+
 impl Snapshot {
-    fn lookup(&self, ip: IpAddr, now: Instant) -> Option<&Decision> {
-        self.prefixes[usize::from(ip.is_ipv6())]
-            .iter()
-            .find_map(|(&Reverse(bits), table)| {
-                let prefix = IpNet::new(ip, bits).ok()?.trunc();
-                let shard = &table.shards[shard_index(prefix)];
-                shard
-                    .entries
-                    .get(&prefix)?
-                    .iter()
-                    .rev()
-                    .find(|d| d.until > now)
-            })
+    // The most severe active decision wins. Ties go to the longest prefix,
+    // then to the latest update. Tables are ordered longest first, so the
+    // first ban found is final.
+    fn lookup(&self, ip: IpAddr, now: Instant, fallback: Action) -> Option<&Decision> {
+        let mut best: Option<(u8, &Decision)> = None;
+        for (&Reverse(bits), table) in &self.prefixes[usize::from(ip.is_ipv6())] {
+            let Ok(net) = IpNet::new(ip, bits) else {
+                continue;
+            };
+            let prefix = net.trunc();
+            let Some(entries) = table.shards[shard_index(prefix)].entries.get(&prefix) else {
+                continue;
+            };
+            for d in entries.iter().rev().filter(|d| d.until > now) {
+                let rank = severity(d.action, fallback);
+                if rank == BAN {
+                    return Some(d);
+                }
+                if best.is_none_or(|(b, _)| rank > b) {
+                    best = Some((rank, d));
+                }
+            }
+        }
+        best.map(|(_, d)| d)
     }
 
     fn remove(&mut self, prefix: IpNet, id: u64) {
@@ -287,8 +308,8 @@ mod bench {
             &table(&before).shards[shard_index(b)],
             &table(&next).shards[shard_index(b)]
         ));
-        assert!(before.lookup(a.addr(), now).is_some());
-        assert!(next.lookup(a.addr(), now).is_none());
+        assert!(before.lookup(a.addr(), now, Action::Ban).is_some());
+        assert!(next.lookup(a.addr(), now, Action::Ban).is_none());
         assert_eq!(next.next_expiry, Some(now + Duration::from_secs(10)));
     }
 
@@ -313,6 +334,94 @@ mod bench {
         assert_eq!(action("challenge"), Some(Action::Ban));
         assert_eq!(action("captcha"), Some(Action::Captcha));
         assert_eq!(action("custom"), None);
+    }
+
+    fn add(s: &mut Snapshot, net: &str, id: u64, action: Option<Action>, until: Instant) {
+        let decision = Decision {
+            id,
+            action,
+            origin: "cscli".into(),
+            until,
+        };
+        s.insert(network(net).unwrap(), decision);
+    }
+
+    #[test]
+    fn captcha_on_longer_prefix_does_not_hide_ban() {
+        let now = Instant::now();
+        let hour = now + Duration::from_secs(3600);
+        let mut s = Snapshot::default();
+        add(&mut s, "192.0.2.0/24", 1, Some(Action::Ban), hour);
+        add(&mut s, "192.0.2.7/32", 2, Some(Action::Captcha), hour);
+        let d = s
+            .lookup("192.0.2.7".parse().unwrap(), now, Action::Captcha)
+            .unwrap();
+        assert_eq!((d.id, d.action), (1, Some(Action::Ban)));
+    }
+
+    #[test]
+    fn later_captcha_does_not_hide_ban() {
+        let now = Instant::now();
+        let hour = now + Duration::from_secs(3600);
+        let mut s = Snapshot::default();
+        add(&mut s, "192.0.2.7/32", 1, Some(Action::Ban), hour);
+        add(&mut s, "192.0.2.7/32", 2, Some(Action::Captcha), hour);
+        let d = s
+            .lookup("192.0.2.7".parse().unwrap(), now, Action::Captcha)
+            .unwrap();
+        assert_eq!((d.id, d.action), (1, Some(Action::Ban)));
+    }
+
+    #[test]
+    fn expired_ban_does_not_outrank_active_captcha() {
+        let now = Instant::now();
+        let mut s = Snapshot::default();
+        add(&mut s, "192.0.2.0/24", 1, Some(Action::Ban), now);
+        add(
+            &mut s,
+            "192.0.2.7/32",
+            2,
+            Some(Action::Captcha),
+            now + Duration::from_secs(3600),
+        );
+        add(&mut s, "192.0.2.7/32", 3, Some(Action::Ban), now);
+        let d = s
+            .lookup("192.0.2.7".parse().unwrap(), now, Action::Ban)
+            .unwrap();
+        assert_eq!((d.id, d.action), (2, Some(Action::Captcha)));
+    }
+
+    #[test]
+    fn deleting_ban_reveals_captcha() {
+        let now = Instant::now();
+        let hour = now + Duration::from_secs(3600);
+        let mut s = Snapshot::default();
+        add(&mut s, "192.0.2.0/24", 1, Some(Action::Ban), hour);
+        add(&mut s, "192.0.2.7/32", 2, Some(Action::Captcha), hour);
+        s.remove(network("192.0.2.0/24").unwrap(), 1);
+        let d = s
+            .lookup("192.0.2.7".parse().unwrap(), now, Action::Captcha)
+            .unwrap();
+        assert_eq!((d.id, d.action), (2, Some(Action::Captcha)));
+    }
+
+    #[test]
+    fn unknown_type_ranks_as_fallback() {
+        let now = Instant::now();
+        let hour = now + Duration::from_secs(3600);
+        let ip = "192.0.2.7".parse().unwrap();
+        // Unknown type on the shorter prefix, captcha on the longer one.
+        let mut s = Snapshot::default();
+        add(&mut s, "192.0.2.0/24", 1, None, hour);
+        add(&mut s, "192.0.2.7/32", 2, Some(Action::Captcha), hour);
+        assert_eq!(s.lookup(ip, now, Action::Ban).unwrap().id, 1);
+        assert_eq!(s.lookup(ip, now, Action::Captcha).unwrap().id, 2);
+        // And the reverse: the tie still goes to the longest prefix.
+        let mut s = Snapshot::default();
+        add(&mut s, "192.0.2.0/24", 1, Some(Action::Captcha), hour);
+        add(&mut s, "192.0.2.7/32", 2, None, hour);
+        assert_eq!(s.lookup(ip, now, Action::Captcha).unwrap().id, 2);
+        assert_eq!(s.lookup(ip, now, Action::Ban).unwrap().id, 2);
     }
 
     // Keep an Arc to the published snapshot, as the real cache does.
@@ -347,7 +456,7 @@ mod bench {
             snapshot = next;
             let now = Instant::now();
             for i in 0..200_000 {
-                black_box(snapshot.lookup(black_box(ip(i)), start));
+                black_box(snapshot.lookup(black_box(ip(i)), start, Action::Ban));
             }
             reads.push(now.elapsed().as_nanos() / 200_000);
         }

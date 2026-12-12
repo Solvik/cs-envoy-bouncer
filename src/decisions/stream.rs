@@ -16,7 +16,7 @@ use envoy_proxy_dynamic_modules_rust_sdk::envoy_log_warn;
 use std::eprintln as envoy_log_warn;
 
 use super::{decoder::Decoder, Decision, Snapshot};
-use crate::config::{Failure, Startup, Stream};
+use crate::config::{Action, Failure, Startup, Stream};
 
 #[derive(Default)]
 pub struct Cache {
@@ -59,10 +59,15 @@ impl Cache {
         self.failed.load(Ordering::Acquire)
     }
 
-    pub fn lookup(&self, ip: IpAddr, settings: &Stream) -> Result<Option<Decision>, ()> {
+    pub fn lookup(
+        &self,
+        ip: IpAddr,
+        settings: &Stream,
+        fallback: Action,
+    ) -> Result<Option<Decision>, ()> {
         let snapshot = self.snapshot.load();
         if let Some(snapshot) = snapshot.as_ref() {
-            if let Some(d) = snapshot.lookup(ip, Instant::now()) {
+            if let Some(d) = snapshot.lookup(ip, Instant::now(), fallback) {
                 return Ok(Some(d.clone()));
             }
         } else if settings.startup_action == Startup::Deny {
@@ -297,7 +302,7 @@ mod tests {
         let ip = "192.0.2.1".parse().unwrap();
         assert_eq!(
             next.cache
-                .lookup(ip, &next.settings)
+                .lookup(ip, &next.settings, Action::Ban)
                 .unwrap()
                 .unwrap()
                 .action,
@@ -313,10 +318,14 @@ mod tests {
         let (sub, _) = attach("recovery-key");
         let ip = "192.0.2.1".parse().unwrap();
         let miss = "192.0.2.2".parse().unwrap();
-        assert!(sub.cache.lookup(ip, &sub.settings).is_err());
+        assert!(sub.cache.lookup(ip, &sub.settings, Action::Ban).is_err());
         let mut policy = sub.settings.clone();
         policy.startup_action = Startup::Passthrough;
-        assert!(sub.cache.lookup(ip, &policy).unwrap().is_none());
+        assert!(sub
+            .cache
+            .lookup(ip, &policy, Action::Ban)
+            .unwrap()
+            .is_none());
         receive(&sub, BAN, false);
         let last = lock(&sub.cache.last_full).unwrap();
         assert!(!sub.cache.needs_full(last + Duration::from_secs(899)));
@@ -325,14 +334,26 @@ mod tests {
         for (data, reset) in [(&empty[..5], false), (&empty[..], true)] {
             receive(&sub, data, reset);
             assert!(sub.cache.failed.load(Ordering::Acquire));
-            assert!(sub.cache.lookup(ip, &policy).unwrap().is_some());
-            assert!(sub.cache.lookup(miss, &policy).unwrap().is_none());
+            assert!(sub
+                .cache
+                .lookup(ip, &policy, Action::Ban)
+                .unwrap()
+                .is_some());
+            assert!(sub
+                .cache
+                .lookup(miss, &policy, Action::Ban)
+                .unwrap()
+                .is_none());
             let mut closed = policy.clone();
             closed.failure_action = Failure::Deny;
-            assert!(sub.cache.lookup(miss, &closed).is_err());
+            assert!(sub.cache.lookup(miss, &closed, Action::Ban).is_err());
         }
         receive(&sub, empty, false);
         assert!(!sub.cache.failed.load(Ordering::Acquire));
-        assert!(sub.cache.lookup(ip, &policy).unwrap().is_none());
+        assert!(sub
+            .cache
+            .lookup(ip, &policy, Action::Ban)
+            .unwrap()
+            .is_none());
     }
 }
