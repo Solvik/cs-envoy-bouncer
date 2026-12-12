@@ -363,8 +363,11 @@ impl RawAppSec {
         let internal_path = self
             .internal_path
             .unwrap_or_else(|| "/crowdsec-internal/challenge/".into());
-        if !internal_path.starts_with('/') || !internal_path.ends_with('/') {
-            return Err("appsec.internal_path must start and end with '/'".into());
+        if internal_path.len() < 2
+            || !internal_path.starts_with('/')
+            || !internal_path.ends_with('/')
+        {
+            return Err("appsec.internal_path must start and end with '/' and not be '/'".into());
         }
         Ok(AppSec {
             path,
@@ -464,10 +467,11 @@ mod tests {
         assert!(!c.internal(b"/app/crowdsec-internal/challenge/x"));
         let lapi_only = Config::parse(br#"{"lapi":{"cluster":"l","api_key":"k"}}"#).unwrap();
         assert!(!lapi_only.internal(b"/crowdsec-internal/challenge/submit"));
-        assert!(Config::parse(
-            br#"{"appsec":{"cluster":"a","api_key":"k","internal_path":"nope"}}"#
-        )
-        .is_err());
+        for bad in ["nope", "nope/", "/", "/nope"] {
+            let raw =
+                format!(r#"{{"appsec":{{"cluster":"a","api_key":"k","internal_path":"{bad}"}}}}"#);
+            assert!(Config::parse(raw.as_bytes()).is_err(), "{bad}");
+        }
     }
 
     #[test]

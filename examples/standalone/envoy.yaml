@@ -12,6 +12,7 @@ static_resources:
                 use_remote_address: true
                 xff_num_trusted_hops: 0
                 normalize_path: true
+                merge_slashes: true
                 route_config:
                   name: routes
                   virtual_hosts:
