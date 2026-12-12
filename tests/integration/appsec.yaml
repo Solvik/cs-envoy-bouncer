@@ -1,0 +1,9 @@
+name: integration/appsec
+default_remediation: ban
+inband_rules:
+  - integration/marker
+inband_options:
+  request_body_in_memory_limit: 67108864
+on_load:
+  - apply:
+      - SetMaxBodySize(67108864)

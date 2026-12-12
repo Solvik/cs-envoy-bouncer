@@ -1,0 +1,8 @@
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!scripts/
+!poc-dynmod/module/envoy-sdk/VERSION.txt
+!poc-dynmod/module/envoy-sdk/source/extensions/dynamic_modules/sdk/rust/
+!poc-dynmod/module/envoy-sdk/source/extensions/dynamic_modules/abi/abi.h

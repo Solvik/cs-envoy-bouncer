@@ -1,0 +1,36 @@
+name: Test
+on: [push, pull_request, workflow_call]
+permissions:
+  contents: read
+
+jobs:
+  module:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        minor: ["1.38", "1.40"]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: ./scripts/verify.sh "${{ matrix.minor }}"
+
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install kind
+        run: |
+          cd "$RUNNER_TEMP"
+          url=https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0
+          curl -fsSLO "$url/kind-linux-amd64"
+          curl -fsSL "$url/kind-linux-amd64.sha256sum" | sha256sum -c -
+          chmod +x kind-linux-amd64
+          echo "KIND=$RUNNER_TEMP/kind-linux-amd64" >> "$GITHUB_ENV"
+      - name: Exercise Envoy Gateway with live and stream decisions
+        run: ./tests/kind/run.sh

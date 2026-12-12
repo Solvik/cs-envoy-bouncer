@@ -1,0 +1,17 @@
+name: integration/marker
+description: Detect the integration test marker in the request body
+rules:
+  - zones:
+      - RAW_BODY
+      - BODY_ARGS
+    match:
+      type: contains
+      value: "crowdsec-test-deny"
+labels:
+  type: exploit
+  service: http
+  confidence: 3
+  spoofable: 0
+  behavior: "http:exploit"
+  label: "Integration marker"
+  classification: []

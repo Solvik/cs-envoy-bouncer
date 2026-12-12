@@ -1,0 +1,92 @@
+static_resources:
+  listeners:
+    - name: ingress
+      address:
+        socket_address: {address: 0.0.0.0, port_value: 10000}
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress
+                use_remote_address: true
+                xff_num_trusted_hops: 0
+                normalize_path: true
+                route_config:
+                  name: routes
+                  virtual_hosts:
+                    - name: default
+                      domains: ["*"]
+                      routes:
+                        - match: {path: /ready}
+                          route: {cluster: backend}
+                          typed_per_filter_config:
+                            envoy.filters.http.dynamic_modules:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilterPerRoute
+                              dynamic_module_config: &module
+                                name: crowdsec
+                                do_not_close: true
+                              filter_name: crowdsec
+                              filter_config:
+                                "@type": type.googleapis.com/google.protobuf.StringValue
+                                value: '{"enabled":false}'
+                        - match: {prefix: /}
+                          route: {cluster: backend, timeout: 90s}
+                http_filters:
+                  - name: envoy.filters.http.dynamic_modules
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+                      dynamic_module_config: *module
+                      filter_name: crowdsec
+                      filter_config:
+                        "@type": type.googleapis.com/google.protobuf.StringValue
+                        value: |
+                          {
+                            "lapi": {
+                              "cluster": "lapi",
+                              "api_key_file": "/run/secrets/bouncer_key",
+                              "update_frequency": 2,
+                              "startup_action": "deny"
+                            },
+                            "appsec": {
+                              "cluster": "appsec",
+                              "max_body_bytes": 67108864,
+                              "failure_action": "deny",
+                              "timeout_ms": 60000
+                            },
+                            "excluded_locations": ["/health"]
+                          }
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: lapi
+      type: STRICT_DNS
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: lapi
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: {address: crowdsec, port_value: 8080}
+    - name: appsec
+      type: STRICT_DNS
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: appsec
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: {address: crowdsec, port_value: 7422}
+    - name: backend
+      type: STRICT_DNS
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: backend
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: {address: backend, port_value: 8000}

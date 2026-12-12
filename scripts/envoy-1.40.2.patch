@@ -1,0 +1,20 @@
+--- a/src/http.rs
++++ b/src/http.rs
+@@ -35,7 +35,7 @@
+   ///
+   /// * `event_id` is the ID of the event that was scheduled with
+   ///   [`EnvoyHttpFilterConfigScheduler::commit`] to distinguish multiple scheduled events.
+-  fn on_scheduled(&self, _event_id: u64) {}
++  fn on_scheduled(&self, _envoy_config: &mut EnvoyHttpFilterConfigImpl, _event_id: u64) {}
+ 
+   /// This is called when an HTTP callout initiated via
+   /// [`EnvoyHttpFilterConfig::send_http_callout`] completes.
+@@ -4755,7 +4755,7 @@
+   ) {
+     let config = config_ptr as *mut *mut dyn HttpFilterConfig<EnvoyHttpFilterImpl>;
+     let config = &**config;
+-    config.on_scheduled(event_id);
++    config.on_scheduled(&mut EnvoyHttpFilterConfigImpl { raw_ptr: _envoy_ptr }, event_id);
+   }
+ }
+ 

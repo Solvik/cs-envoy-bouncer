@@ -1,0 +1,10 @@
+# kubectl -n protected patch envoyextensionpolicy crowdsec --type=json --patch-file examples/gateway/stream-patch.yaml
+# Verify the generated name via Envoy admin /clusters for your own installation.
+- op: replace
+  path: /spec/dynamicModule/0/config/lapi
+  value:
+    mode: stream
+    cluster: envoyextensionpolicy/protected/crowdsec/backend/lapi/gateway/protected/ingress/0
+    api_key_file: /run/crowdsec/bouncer_key
+    update_frequency: 2
+    startup_action: deny

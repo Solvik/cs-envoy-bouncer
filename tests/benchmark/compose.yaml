@@ -1,0 +1,15 @@
+# An overlay for tests/integration/compose.yaml. All paths are relative to it.
+services:
+  apache:
+    build: ../benchmark
+    image: crowdsec-apache:bench
+    cpus: 2
+  envoy:
+    cpus: 2
+  crowdsec:
+    volumes:
+      - ../benchmark/bouncer_key:/run/secrets/bouncer_key_apache:ro
+  backend:
+    volumes:
+      - ../benchmark/bench.py:/bench.py:ro
+    command: ["python", "/bench.py", "serve"]

@@ -1,0 +1,61 @@
+apiVersion: v1
+kind: Pod
+metadata: {name: crowdsec, labels: {app: crowdsec}}
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: crowdsec
+      image: crowdsecurity/crowdsec:v1.8.3
+      command: ["/bin/bash", "-ec"]
+      args:
+        - |
+          sed '/^prepare_hub$/d' /docker_start.sh > /tmp/offline-start.sh
+          exec bash /tmp/offline-start.sh
+      env:
+        - {name: DISABLE_ONLINE_API, value: "true"}
+        - {name: CROWDSEC_BYPASS_DB_VOLUME_CHECK, value: "true"}
+      readinessProbe:
+        tcpSocket: {port: 7422}
+        periodSeconds: 2
+      volumeMounts:
+        - {name: secret, mountPath: /run/secrets, readOnly: true}
+        - {name: fixtures, subPath: acquis.yaml, mountPath: /etc/crowdsec/acquis.d/appsec.yaml}
+        - {name: fixtures, subPath: appsec.yaml, mountPath: /etc/crowdsec/appsec-configs/integration.yaml}
+        - {name: fixtures, subPath: rule.yaml, mountPath: /etc/crowdsec/appsec-rules/marker.yaml}
+  volumes:
+    - name: secret
+      secret: {secretName: bouncer}
+    - name: fixtures
+      configMap: {name: fixtures}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: crowdsec}
+spec:
+  selector: {app: crowdsec}
+  ports:
+    - {name: lapi, port: 8080}
+    - {name: appsec, port: 7422}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: backend, labels: {app: backend}}
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: backend
+      image: python:3.13-alpine
+      command: ["python", "/test/backend.py"]
+      volumeMounts:
+        - {name: fixtures, mountPath: /test}
+  volumes:
+    - name: fixtures
+      configMap: {name: fixtures}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: backend}
+spec:
+  selector: {app: backend}
+  ports:
+    - {name: http, port: 8000}

@@ -1,0 +1,8 @@
+# Optional Backend resource for an external CrowdSec instance. Configure
+# Backend TLS and replace the example hostname before sending credentials.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata: {name: external-appsec, namespace: protected}
+spec:
+  endpoints:
+    - fqdn: {hostname: appsec.example.com, port: 443}

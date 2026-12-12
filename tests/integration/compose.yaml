@@ -1,0 +1,53 @@
+services:
+  module:
+    image: envoy-crowdsec-bouncer:${MODULE_TAG:-dev}
+    build:
+      context: ../..
+      args:
+        ENVOY_MINOR: ${ENVOY_MINOR:-1.40}
+    volumes:
+      - modules:/dynamic-modules
+  crowdsec:
+    image: crowdsecurity/crowdsec:v1.8.3
+    # This fixture uses only the bundled hub and the mounted rule. Skip the
+    # image's unconditional online installation of Docker/CRI log parsers.
+    entrypoint:
+      - /bin/bash
+      - -ec
+      - |
+        sed '/^prepare_hub$$/d' /docker_start.sh > /tmp/offline-start.sh
+        exec bash /tmp/offline-start.sh
+    environment:
+      DISABLE_ONLINE_API: "true"
+      CROWDSEC_BYPASS_DB_VOLUME_CHECK: "true"
+    volumes:
+      - ./bouncer_key:/run/secrets/bouncer_key_envoy:ro
+      - ./acquis.yaml:/etc/crowdsec/acquis.d/appsec.yaml:ro
+      - ./appsec.yaml:/etc/crowdsec/appsec-configs/integration.yaml:ro
+      - ./rule.yaml:/etc/crowdsec/appsec-rules/marker.yaml:ro
+  backend:
+    image: python:3.13-alpine
+    volumes:
+      - ./backend.py:/backend.py:ro
+      - ./check.py:/check.py:ro
+    command: ["python", "/backend.py"]
+  envoy:
+    image: ${ENVOY_IMAGE:-envoyproxy/envoy:v1.40.2}
+    entrypoint: ["/usr/local/bin/envoy"]
+    user: "65532:65532"
+    environment:
+      ENVOY_DYNAMIC_MODULES_SEARCH_PATH: /dynamic-modules
+    command: ["-c", "/etc/envoy/envoy.yaml", "--concurrency", "2"]
+    depends_on:
+      module: {condition: service_completed_successfully}
+      backend: {condition: service_started}
+      crowdsec: {condition: service_started}
+    volumes:
+      - modules:/dynamic-modules:ro
+      - ${TEST_ENVOY_CONFIG:-../../examples/standalone/envoy.yaml}:/etc/envoy/envoy.yaml:ro
+      - ./bouncer_key:/run/secrets/bouncer_key:ro
+networks:
+  default:
+    internal: true
+volumes:
+  modules: {}
