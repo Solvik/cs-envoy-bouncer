@@ -68,12 +68,24 @@ spec:
     - matches: [{path: {type: Exact, value: /ready}}]
       backendRefs: [{name: backend, port: 8000}]
 ---
+# Bot challenge: the filter must see the reserved prefix (appsec.internal_path) and answers it
+# itself, so the backend is never reached. Keep this route covered by the policy below.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: challenge, namespace: protected}
+spec:
+  parentRefs: [{name: ingress}]
+  rules:
+    - matches: [{path: {type: PathPrefix, value: /crowdsec-internal/challenge/}}]
+      backendRefs: [{name: backend, port: 8000}]
+---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyExtensionPolicy
 metadata: {name: crowdsec, namespace: protected}
 spec:
   targetRefs:
     - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: protected}
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: challenge}
   backends:
     - name: lapi
       backendRef: {name: crowdsec, port: 8080}
