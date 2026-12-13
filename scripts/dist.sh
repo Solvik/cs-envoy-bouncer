@@ -1,27 +1,18 @@
 #!/bin/sh
-# Build the four native Linux artifacts and ask each stock proxy to load it.
+# Build every module in envoy-versions.txt for both Linux architectures and
+# ask the matching stock Envoy to load it. Output: dist/envoy-MINOR/linux-ARCH/.
 set -eu
 cd "$(dirname "$0")/.."
-for minor in 1.40 1.38; do
-    case "$minor" in
-        1.40) out=dist; tag=1.40.2 ;;
-        1.38) out=dist/envoy-1.38; tag=1.38.9 ;;
-    esac
-    for arch in arm64 amd64; do
-        directory="$out/linux-$arch"
+awk '!/^#/ && NF {print $1, $2}' envoy-versions.txt | while read -r minor version; do
+    for arch in amd64 arm64; do
+        directory="dist/envoy-$minor/linux-$arch"
         mkdir -p "$directory"
         docker build --platform "linux/$arch" --build-arg "ENVOY_MINOR=$minor" --target artifact \
             --output "type=local,dest=$directory" .
-        docker run --rm --platform "linux/$arch" --network none \
-            -v "$PWD/$directory:/dynamic-modules:ro" \
-            -v "$PWD/examples/standalone/envoy.yaml:/etc/envoy/envoy.yaml:ro" \
-            -v "$PWD/tests/integration/bouncer_key:/run/secrets/bouncer_key:ro" \
-            -e ENVOY_DYNAMIC_MODULES_SEARCH_PATH=/dynamic-modules \
-            --entrypoint /usr/local/bin/envoy "envoyproxy/envoy:distroless-v$tag" \
-            --mode validate -c /etc/envoy/envoy.yaml --concurrency 2
-        echo "Validated $tag $arch"
+        ./scripts/validate.sh "$directory" "envoyproxy/envoy:distroless-v$version" "linux/$arch"
+        echo "Validated Envoy $version $arch"
     done
 done
 cd dist
-shasum -a 256 linux-*/libcrowdsec.so envoy-1.38/linux-*/libcrowdsec.so > SHA256SUMS
+shasum -a 256 envoy-*/linux-*/libcrowdsec.so > SHA256SUMS
 shasum -a 256 -c SHA256SUMS

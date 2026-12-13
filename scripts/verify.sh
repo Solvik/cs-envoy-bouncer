@@ -2,17 +2,17 @@
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p .build
-if [ "$#" -eq 0 ]; then set -- 1.40 1.38; fi
+# Default: every minor in envoy-versions.txt. The newest one runs every mode.
+latest=$(awk '!/^#/ && NF {print $1}' envoy-versions.txt | sort -t. -k1,1n -k2,2n | tail -1)
+if [ "$#" -eq 0 ]; then set -- $(awk '!/^#/ && NF {print $1}' envoy-versions.txt); fi
 for minor in "$@"; do
-    if [ "$minor" = "1.40" ]; then
-        export ENVOY_MINOR=1.40 MODULE_TAG=dev ENVOY_IMAGE=envoyproxy/envoy:distroless-v1.40.2
-        modes="stream metrics captcha hcaptcha recaptcha timeouts live"
-    elif [ "$minor" = 1.38 ]; then
-        export ENVOY_MINOR=1.38 MODULE_TAG=dev-138 ENVOY_IMAGE=envoyproxy/envoy:v1.38.9
-        modes="stream metrics live"
+    version=$(awk -v m="$minor" '$1 == m {print $2}' envoy-versions.txt)
+    [ -n "$version" ] || { echo "Unsupported Envoy minor $minor" >&2; exit 1; }
+    export ENVOY_MINOR="$minor" MODULE_TAG="dev-$minor" ENVOY_IMAGE="envoyproxy/envoy:distroless-v$version"
+    if [ "$minor" = "$latest" ]; then
+        modes="stream challenge metrics captcha hcaptcha recaptcha timeouts live"
     else
-        echo "Unsupported Envoy minor $minor" >&2
-        exit 1
+        modes="stream challenge metrics live"
     fi
     docker build --build-arg ENVOY_MINOR="$minor" --target test . > ".build/unit-$minor.log" 2>&1 || { tail -18 ".build/unit-$minor.log"; exit 1; }
     echo "Unit $minor OK"
@@ -20,7 +20,7 @@ for minor in "$@"; do
         mode=$job
         export CAPTCHA_PROVIDER=turnstile REQUESTS=24 WORKERS=4
         case "$job" in
-            stream) if [ "$minor" = 1.40 ]; then export REQUESTS=400 WORKERS=32; fi ;;
+            stream) if [ "$minor" = "$latest" ]; then export REQUESTS=400 WORKERS=32; fi ;;
             hcaptcha|recaptcha) mode=captcha; export CAPTCHA_PROVIDER=$job ;;
         esac
         log=".build/test-$minor-$job.log"

@@ -1,15 +1,21 @@
 #!/bin/sh
-# Fetch the Rust SDK from the Envoy 1.40.2 release sources. That SDK discards
-# the Envoy argument to the scheduled config callback; the patch forwards it.
+# Usage: prepare-sdk.sh [MINOR]   (default 1.40)
+# Fetch the Rust SDK of the Envoy release pinned in envoy-versions.txt,
+# check its checksum and adapt it with scripts/sdk/MINOR.sh into .build/envoy-sdk.
+# Outside Docker only 1.40 is supported: other minors need GNU sed and their
+# scripts/Cargo-MINOR.lock (the Dockerfile handles both).
 set -eu
 cd "$(dirname "$0")/.."
-version=1.40.2
+minor=${1:-1.40}
+line=$(awk -v m="$minor" '$1 == m {print $2, $3}' envoy-versions.txt)
+[ -n "$line" ] || { echo "Envoy $minor is not in envoy-versions.txt" >&2; exit 1; }
+set -- $line
+version=$1 sum=$2
 archive=.build/envoy-$version.tar.gz
 mkdir -p .build
 if [ ! -f "$archive" ]; then
     curl -fsSL --retry 3 "https://codeload.github.com/envoyproxy/envoy/tar.gz/refs/tags/v$version" -o "$archive"
 fi
-sum=5238e7c8accea26de78c89169945fd47478555852e4e1ae043ab7d13575ffa81
 if command -v sha256sum >/dev/null; then
     echo "$sum  $archive" | sha256sum -c -
 else
@@ -23,4 +29,5 @@ mkdir -p "$dest/abi"
 cp -R ".build/$modules/sdk/rust/src" "$dest/"
 cp ".build/$modules/sdk/rust/Cargo.toml" ".build/$modules/sdk/rust/build.rs" "$dest/"
 cp ".build/$modules/abi/abi.h" "$dest/abi/"
-patch -s -d "$dest" -p1 < scripts/envoy-$version.patch
+scripts=$PWD/scripts/sdk
+(cd "$dest" && "$scripts/$minor.sh")

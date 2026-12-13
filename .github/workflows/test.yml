@@ -1,21 +1,40 @@
 name: Test
-on: [push, pull_request, workflow_call]
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
 permissions:
   contents: read
 
 jobs:
+  versions:
+    runs-on: ubuntu-latest
+    outputs:
+      minors: ${{ steps.read.outputs.minors }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: read
+        run: echo "minors=$(awk '!/^#/ && NF {print $1}' envoy-versions.txt | jq -Rnc '[inputs]')" >> "$GITHUB_OUTPUT"
+
   module:
+    needs: versions
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        minor: ["1.38", "1.40"]
+        minor: ${{ fromJSON(needs.versions.outputs.minors) }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: ./scripts/verify.sh "${{ matrix.minor }}"
+      - run: ./scripts/verify.sh "$MINOR"
+        env:
+          MINOR: ${{ matrix.minor }}
 
   gateway:
     runs-on: ubuntu-latest

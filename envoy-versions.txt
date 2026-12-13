@@ -1,0 +1,7 @@
+# Supported Envoy minor releases. One line per minor:
+#   minor  release  sha256 of the GitHub source archive  cargo features
+# Keep the newest minor first. The release CI builds every line. scripts/update-envoy.sh bumps the release
+# and checksum when Envoy publishes a patch release.
+1.40 1.40.2 5238e7c8accea26de78c89169945fd47478555852e4e1ae043ab7d13575ffa81 -
+1.39 1.39.6 f938453f950137b811a7119a21a606c81c6a4b0ef222fbac084a941c24bb3495 -
+1.38 1.38.9 2a165caef8f2cbc2262211b95574721a9f9dff841239459fa3f6918b133544e2 envoy138

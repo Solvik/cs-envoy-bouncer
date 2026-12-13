@@ -1,0 +1,61 @@
+name: Envoy updates
+# Daily: open a pull request when Envoy publishes a patch release of a
+# supported minor, and an issue when it publishes a new minor.
+# Needs "Allow GitHub Actions to create and approve pull requests" in the
+# repository settings (Actions > General).
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Look for new Envoy releases
+        id: check
+        shell: bash
+        run: |
+          ./scripts/update-envoy.sh | tee changes.txt
+          echo "bumps=$(grep -c '^bump ' changes.txt || true)" >> "$GITHUB_OUTPUT"
+          echo "minor=$(awk '$1 == "minor" {print $2}' changes.txt)" >> "$GITHUB_OUTPUT"
+      - name: Open a pull request for patch releases
+        if: steps.check.outputs.bumps != '0'
+        run: |
+          # One rolling branch and pull request, rebuilt from the default branch.
+          branch=envoy-updates
+          versions=$(awk '$1 == "bump" {printf "%s%s", sep, $4; sep=", "}' changes.txt)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$branch"
+          git commit -am "build: Envoy $versions"
+          git push --force origin "$branch"
+          body="$(awk '$1 == "bump" {print "- Envoy " $2 ": " $3 " -> " $4}' changes.txt)
+
+          The module is rebuilt against each new SDK and the Envoy images follow. Tag a release after merging to publish them."
+          if [ -n "$(gh pr list --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            gh pr edit "$branch" --title "build: Envoy $versions" --body "$body"
+          else
+            gh pr create --head "$branch" --title "build: Envoy $versions" --body "$body"
+          fi
+          # Events from GITHUB_TOKEN do not start workflows, except dispatches.
+          gh workflow run test.yml --ref "$branch"
+      - name: Open an issue for a new minor release
+        if: steps.check.outputs.minor != ''
+        env:
+          MINOR: ${{ steps.check.outputs.minor }}
+        run: |
+          title="Support Envoy $MINOR"
+          if [ -z "$(gh issue list --state all --search "\"$title\" in:title" --json number --jq '.[].number')" ]; then
+            gh issue create --title "$title" --body "Envoy $MINOR is out. A new minor ships a new dynamic module SDK and ABI: add a line to envoy-versions.txt and a scripts/sdk/$MINOR.sh adaptation, then run ./scripts/verify.sh $MINOR. Consider dropping minors past their end of life (see RELEASES.md in envoyproxy/envoy)."
+          fi

@@ -1,51 +1,170 @@
 name: Release
+# Pushing a v*.*.* tag publishes. A manual run, even on a tag, builds and
+# validates everything and publishes nothing.
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  test:
-    uses: ./.github/workflows/test.yml
-
-  release:
-    needs: test
+  versions:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    permissions:
-      contents: write
-      packages: write
+    outputs:
+      envoy: ${{ steps.read.outputs.envoy }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - id: read
+        run: |
+          echo "envoy=$(awk '!/^#/ && NF {print $1, $2}' envoy-versions.txt |
+            jq -Rnc '[inputs | split(" ") | {minor: .[0], version: .[1]}]')" >> "$GITHUB_OUTPUT"
       - name: Verify the tag matches Cargo.toml
+        if: github.event_name == 'push'
         run: test "$GITHUB_REF_NAME" = "v$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
-      - uses: docker/setup-qemu-action@v3
+
+  test:
+    uses: ./.github/workflows/test.yml
+
+  # One native build per Envoy minor and architecture. Images are pushed by
+  # digest here and assembled into multi-architecture tags by the merge job.
+  build:
+    needs: [versions, test]
+    strategy:
+      fail-fast: true
+      matrix:
+        envoy: ${{ fromJSON(needs.versions.outputs.envoy) }}
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      MINOR: ${{ matrix.envoy.minor }}
+      VERSION: ${{ matrix.envoy.version }}
+      ARCH: ${{ matrix.arch }}
+      PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v3
-      - name: Build and validate each library in stock Envoy
-        run: ./scripts/dist.sh
+      - name: Build the module
+        run: |
+          docker buildx build --platform "linux/$ARCH" --build-arg "ENVOY_MINOR=$MINOR" \
+            --target artifact --output type=local,dest=module .
+      - name: Load it in stock Envoy
+        run: ./scripts/validate.sh module "envoyproxy/envoy:distroless-v$VERSION"
+      - name: Build the Envoy image and validate it
+        run: |
+          docker buildx build --load --build-arg "ENVOY_VERSION=$VERSION" --target envoy \
+            -f release/Dockerfile -t candidate module
+          ./scripts/validate.sh "" candidate
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-${{ matrix.envoy.minor }}-${{ matrix.arch }}
+          path: module/libcrowdsec.so
+          if-no-files-found: error
+      - uses: docker/login-action@v3
+        if: env.PUBLISH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push both images by digest
+        if: env.PUBLISH == 'true'
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          mkdir -p digests
+          for target in init envoy; do
+            name=$repo; [ "$target" = envoy ] && name=$repo/envoy
+            docker buildx build --platform "linux/$ARCH" --build-arg "ENVOY_VERSION=$VERSION" \
+              --target "$target" -f release/Dockerfile \
+              --output "type=image,name=$name,push-by-digest=true,name-canonical=true,push=true" \
+              --metadata-file meta.json module
+            jq -r '."containerimage.digest"' meta.json > "digests/$target-$MINOR-$ARCH"
+          done
+      - uses: actions/upload-artifact@v4
+        if: env.PUBLISH == 'true'
+        with:
+          name: digests-${{ matrix.envoy.minor }}-${{ matrix.arch }}
+          path: digests/
+          if-no-files-found: error
+
+  # Tags, for release vX.Y.Z and Envoy A.B.C:
+  #   ghcr.io/OWNER/REPO:vX.Y.Z-envoyA.B and :envoyA.B         init container
+  #   ghcr.io/OWNER/REPO/envoy:distroless-vA.B.C-vX.Y.Z
+  #   ghcr.io/OWNER/REPO/envoy:distroless-vA.B.C                Envoy with the module
+  #   ghcr.io/OWNER/REPO/envoy:distroless-vA.B                  latest patch of that minor
+  merge:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: [versions, build]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    strategy:
+      matrix:
+        envoy: ${{ fromJSON(needs.versions.outputs.envoy) }}
+    env:
+      MINOR: ${{ matrix.envoy.minor }}
+      VERSION: ${{ matrix.envoy.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digests-${{ matrix.envoy.minor }}-*
+          merge-multiple: true
+          path: digests
+      - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish init containers and collect release files
+      - name: Create the multi-architecture tags
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          init=() envoy=()
+          for a in amd64 arm64; do
+            init+=("$repo@$(cat "digests/init-$MINOR-$a")")
+            envoy+=("$repo/envoy@$(cat "digests/envoy-$MINOR-$a")")
+          done
+          source=--annotation=index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY
+          docker buildx imagetools create "$source" \
+            --annotation "index:org.opencontainers.image.description=CrowdSec bouncer module for Envoy $MINOR (init container)" \
+            -t "$repo:$GITHUB_REF_NAME-envoy$MINOR" -t "$repo:envoy$MINOR" "${init[@]}"
+          docker buildx imagetools create "$source" \
+            --annotation "index:org.opencontainers.image.description=Envoy $VERSION with the CrowdSec bouncer module" \
+            -t "$repo/envoy:distroless-v$VERSION-$GITHUB_REF_NAME" -t "$repo/envoy:distroless-v$VERSION" \
+            -t "$repo/envoy:distroless-v$MINOR" "${envoy[@]}"
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: [versions, merge]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: module-*
+          path: modules
+      - name: Collect the libraries and checksums
         run: |
           mkdir -p assets
-          for minor in 1.38 1.40; do
-            from=dist
-            if [ "$minor" = 1.38 ]; then from=dist/envoy-1.38; fi
-            for arch in amd64 arm64; do
-              cp "$from/linux-$arch/libcrowdsec.so" "assets/libcrowdsec-envoy$minor-linux-$arch.so"
-            done
-            docker buildx build --platform linux/amd64,linux/arm64 --build-arg "ENVOY_MINOR=$minor" \
-              -t "ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME-envoy$minor" --push .
+          for dir in modules/module-*; do
+            id=${dir#modules/module-}
+            cp "$dir/libcrowdsec.so" "assets/libcrowdsec-envoy${id%-*}-linux-${id##*-}.so"
           done
           cd assets
           sha256sum ./*.so > SHA256SUMS
-      - name: Attach binaries and checksums to the tag
+          cat SHA256SUMS
+      - name: Attach them to the tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes assets/*
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes assets/*
