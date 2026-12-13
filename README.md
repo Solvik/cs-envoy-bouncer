@@ -43,6 +43,7 @@ With plain Envoy, use the same image instead of `envoyproxy/envoy:distroless-v1.
 | --- | --- |
 | [INSTALL.md](INSTALL.md) | Artifacts, Envoy Gateway (Helm), standalone Envoy, first checks |
 | [CONFIGURATION.md](CONFIGURATION.md) | Every option, per-route overrides, decision handling, AppSec, bot challenge, metrics |
+| [COMPARING.md](COMPARING.md) | Parity with the nginx and Apache bouncers, and comparison with ext_authz and WASM |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | Building, tests, supported Envoy versions, releases |
 | [examples/](examples) | Tested standalone Envoy and Envoy Gateway configurations |
 

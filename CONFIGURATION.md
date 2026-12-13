@@ -103,6 +103,15 @@ The client IP comes from `source.address` only, never from a header. An IPv6 zon
 
 For a ban that comes from AppSec, the module answers with the `http_status` of the verdict. CrowdSec sets it from a rule's `SetReturnCode()` or `RateLimit()`, otherwise from the AppSec configuration's `user_blocked_http_code` (403 by default). There is no special case for any code, 429 included. The status is used only if it lies in 400..=599, so a verdict cannot turn a ban into a success or a redirect. `ban.status_code` still applies to LAPI bans and to AppSec bans with a missing or invalid status (including an unreadable 403). `ban.redirect_location` takes precedence over both.
 
+## AppSec timeouts and outages
+
+When AppSec is unreachable, slow or broken, `appsec.failure_action` decides: `deny` (default) answers 503, `passthrough` lets the request through unless LAPI already blocked it.
+
+- A refused connection fails at once. The connect timeout is the AppSec cluster's `connect_timeout` in Envoy.
+- `appsec.timeout_ms` (30 s) bounds the whole exchange, including the client's upload, because the body is streamed during the upload.
+- `appsec.process_timeout_ms` bounds only AppSec's thinking time after the last byte. To cut slow verdicts after, say, 500 ms without cutting slow uploads, set `"process_timeout_ms": 500`.
+- `appsec.send_timeout_ms` bounds the upload to AppSec.
+
 ## AppSec limits
 
 The filter sends each chunk to AppSec using the [CrowdSec protocol](https://docs.crowdsec.net/docs/appsec/protocol/). Envoy holds the body in memory until the verdict. Budget for concurrent uploads. A 200 response that starts before the last request frame is sent causes a local 503.
