@@ -40,15 +40,13 @@ impl Cache {
     pub fn active(&self, out: &mut crate::metrics::Active, now: Instant) {
         let snapshot = self.snapshot.load();
         if let Some(s) = snapshot.as_ref() {
-            for (net, entries) in s
-                .prefixes
-                .iter()
-                .flat_map(|p| p.values())
-                .flat_map(|table| &table.shards)
-                .flat_map(|shard| &shard.entries)
-            {
-                let i = usize::from(net.addr().is_ipv6());
-                for d in entries.iter().filter(|d| d.until > now) {
+            for (i, tables) in s.prefixes.iter().enumerate() {
+                for d in tables
+                    .values()
+                    .flat_map(|table| &table.shards)
+                    .flat_map(|shard| &shard.entries)
+                    .filter(|d| d.until > now)
+                {
                     *out.entry((d.origin.clone(), i)).or_default() += 1;
                 }
             }
@@ -139,7 +137,7 @@ impl Subscription {
                 handle: None,
                 startup,
                 started: Instant::now(),
-                decoder: Ok(Decoder::default()),
+                decoder: Ok(Decoder::new(startup)),
                 success: false,
             });
         }
@@ -276,7 +274,7 @@ mod tests {
             handle: Some(12),
             startup: true,
             started: Instant::now(),
-            decoder: Ok(Decoder::default()),
+            decoder: Ok(Decoder::new(true)),
             success: false,
         });
         sub.headers(12, 200);

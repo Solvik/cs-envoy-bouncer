@@ -5,7 +5,7 @@ mod stream;
 pub use stream::{Cache, Subscription};
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -34,8 +34,61 @@ struct Snapshot {
 
 #[derive(Clone, Default)]
 struct Shard {
-    entries: HashMap<IpNet, Vec<Decision>>,
+    keys: Keys,
+    entries: Vec<Decision>,
     next_expiry: Option<Instant>,
+}
+
+// The table already encodes family and prefix length. Keep only the address
+// in the searchable array. The same index in entries holds the full decision.
+#[derive(Clone)]
+enum Keys {
+    V4(Vec<u32>),
+    V6(Vec<u128>),
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self::V4(Vec::new())
+    }
+}
+
+fn bounds<T: Ord>(keys: &[T], addr: T) -> std::ops::Range<usize> {
+    let end = keys.partition_point(|k| k <= &addr);
+    let mut start = end;
+    while start > 0 && keys[start - 1] == addr {
+        start -= 1;
+    }
+    start..end
+}
+
+impl Keys {
+    fn range(&self, prefix: IpNet) -> std::ops::Range<usize> {
+        match (self, prefix.addr()) {
+            (Keys::V4(v), IpAddr::V4(addr)) => bounds(v, addr.to_bits()),
+            (Keys::V6(v), IpAddr::V6(addr)) => bounds(v, addr.to_bits()),
+            _ => 0..0,
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        match self {
+            Self::V4(v) => {
+                v.remove(index);
+            }
+            Self::V6(v) => {
+                v.remove(index);
+            }
+        }
+    }
+
+    fn retain_active(&mut self, entries: &[Decision], now: Instant) {
+        let mut active = entries.iter().map(|d| d.until > now);
+        match self {
+            Self::V4(v) => v.retain(|_| active.next() == Some(true)),
+            Self::V6(v) => v.retain(|_| active.next() == Some(true)),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -52,7 +105,7 @@ impl Default for Table {
 }
 
 // Mix all address bytes, including the high bytes of short CIDR prefixes.
-// This only selects a shard. HashMap still hashes and compares the full key.
+// This only selects a shard. Lookups compare the entire prefix.
 fn shard_index(net: IpNet) -> usize {
     let n = match net.addr() {
         IpAddr::V4(v) => u64::from(v.to_bits()),
@@ -78,6 +131,94 @@ fn severity(action: Option<Action>, fallback: Action) -> u8 {
     }
 }
 
+impl Shard {
+    fn remove(&mut self, index: usize) {
+        self.entries.remove(index);
+        self.keys.remove(index);
+    }
+
+    fn insert(&mut self, prefix: IpNet, decision: Decision) {
+        let range = self.keys.range(prefix);
+        let mut end = range.end;
+        if let Some(old) = range.rev().find(|&i| self.entries[i].id == decision.id) {
+            self.remove(old);
+            end -= 1;
+        }
+        match (&mut self.keys, prefix.addr()) {
+            (Keys::V4(keys), IpAddr::V4(addr)) => keys.insert(end, addr.to_bits()),
+            (Keys::V6(keys), IpAddr::V6(addr)) => keys.insert(end, addr.to_bits()),
+            // A shard holds one family: only an empty default shard switches.
+            (Keys::V4(_), IpAddr::V6(addr)) => {
+                debug_assert!(self.entries.is_empty());
+                self.keys = Keys::V6(vec![addr.to_bits()]);
+            }
+            (Keys::V6(_), IpAddr::V4(addr)) => {
+                debug_assert!(self.entries.is_empty());
+                self.keys = Keys::V4(vec![addr.to_bits()]);
+            }
+        }
+        self.entries.insert(end, decision);
+    }
+
+    // Full builds append in arrival order and sort once at the end. Sorted
+    // inserts would shift the arrays on every record (quadratic at startup).
+    fn push_unsorted(&mut self, prefix: IpNet, decision: Decision) {
+        match (&mut self.keys, prefix.addr()) {
+            (Keys::V4(keys), IpAddr::V4(addr)) => keys.push(addr.to_bits()),
+            (Keys::V6(keys), IpAddr::V6(addr)) => keys.push(addr.to_bits()),
+            (Keys::V4(_), IpAddr::V6(addr)) => {
+                debug_assert!(self.entries.is_empty());
+                self.keys = Keys::V6(vec![addr.to_bits()]);
+            }
+            (Keys::V6(_), IpAddr::V4(addr)) => {
+                debug_assert!(self.entries.is_empty());
+                self.keys = Keys::V4(vec![addr.to_bits()]);
+            }
+        }
+        self.entries.push(decision);
+    }
+
+    fn sort(&mut self) {
+        match &mut self.keys {
+            Keys::V4(keys) => sort_pairs(keys, &mut self.entries),
+            Keys::V6(keys) => sort_pairs(keys, &mut self.entries),
+        }
+    }
+}
+
+// Stable sort by address, so decisions on one prefix keep arrival order
+// (latest last). A repeated id on the same prefix keeps only its last
+// occurrence, as an incremental insert would. Output is exactly sized.
+fn sort_pairs<T: Ord + Copy>(keys: &mut Vec<T>, entries: &mut Vec<Decision>) {
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_by_key(|&i| keys[i]);
+    let mut keep = vec![true; order.len()];
+    let mut start = 0;
+    while start < order.len() {
+        let mut end = start + 1;
+        while end < order.len() && keys[order[end]] == keys[order[start]] {
+            end += 1;
+        }
+        for a in start..end {
+            if (a + 1..end).any(|b| entries[order[b]].id == entries[order[a]].id) {
+                keep[a] = false;
+            }
+        }
+        start = end;
+    }
+    let kept = keep.iter().filter(|&&k| k).count();
+    let mut old: Vec<Option<Decision>> = std::mem::take(entries).into_iter().map(Some).collect();
+    let old_keys = std::mem::take(keys);
+    keys.reserve_exact(kept);
+    entries.reserve_exact(kept);
+    for (j, &i) in order.iter().enumerate() {
+        if keep[j] {
+            keys.push(old_keys[i]);
+            entries.extend(old[i].take());
+        }
+    }
+}
+
 impl Snapshot {
     // The most severe active decision wins. Ties go to the longest prefix,
     // then to the latest update. Tables are ordered longest first, so the
@@ -89,10 +230,12 @@ impl Snapshot {
                 continue;
             };
             let prefix = net.trunc();
-            let Some(entries) = table.shards[shard_index(prefix)].entries.get(&prefix) else {
-                continue;
-            };
-            for d in entries.iter().rev().filter(|d| d.until > now) {
+            let shard = &table.shards[shard_index(prefix)];
+            for d in shard.entries[shard.keys.range(prefix)]
+                .iter()
+                .rev()
+                .filter(|d| d.until > now)
+            {
                 let rank = severity(d.action, fallback);
                 if rank == BAN {
                     return Some(d);
@@ -112,37 +255,52 @@ impl Snapshot {
             return;
         };
         let idx = shard_index(prefix);
-        if !table.shards[idx].entries.contains_key(&prefix) {
+        let shard = &table.shards[idx];
+        let Some(old) = shard
+            .keys
+            .range(prefix)
+            .rev()
+            .find(|&i| shard.entries[i].id == id)
+        else {
             return;
-        }
+        };
         let shard = Arc::make_mut(&mut Arc::make_mut(table).shards[idx]);
-        if let Some(entries) = shard.entries.get_mut(&prefix) {
-            entries.retain(|d| d.id != id);
-            if entries.is_empty() {
-                shard.entries.remove(&prefix);
-            }
-        }
+        shard.remove(old);
         if shard.entries.is_empty() && table.shards.iter().all(|s| s.entries.is_empty()) {
             tables.remove(&key);
         }
     }
 
     fn insert(&mut self, prefix: IpNet, decision: Decision) {
-        use std::collections::hash_map::Entry;
         let table = self.prefixes[usize::from(prefix.addr().is_ipv6())]
             .entry(Reverse(prefix.prefix_len()))
             .or_default();
         let shard = Arc::make_mut(&mut Arc::make_mut(table).shards[shard_index(prefix)]);
         self.next_expiry = earliest(self.next_expiry, decision.until);
         shard.next_expiry = earliest(shard.next_expiry, decision.until);
-        match shard.entries.entry(prefix) {
-            Entry::Vacant(slot) => {
-                slot.insert(vec![decision]);
-            }
-            Entry::Occupied(mut slot) => {
-                let entries = slot.get_mut();
-                entries.retain(|d| d.id != decision.id);
-                entries.push(decision);
+        shard.insert(prefix, decision);
+    }
+
+    fn append(&mut self, prefix: IpNet, decision: Decision) {
+        let table = self.prefixes[usize::from(prefix.addr().is_ipv6())]
+            .entry(Reverse(prefix.prefix_len()))
+            .or_default();
+        let shard = Arc::make_mut(&mut Arc::make_mut(table).shards[shard_index(prefix)]);
+        self.next_expiry = earliest(self.next_expiry, decision.until);
+        shard.next_expiry = earliest(shard.next_expiry, decision.until);
+        shard.push_unsorted(prefix, decision);
+    }
+
+    // Completes a build made with append(). The snapshot is still private,
+    // so make_mut never copies.
+    fn finish_build(&mut self) {
+        for tables in &mut self.prefixes {
+            for table in tables.values_mut() {
+                for shard in &mut Arc::make_mut(table).shards {
+                    if !shard.entries.is_empty() {
+                        Arc::make_mut(shard).sort();
+                    }
+                }
             }
         }
     }
@@ -161,12 +319,13 @@ impl Snapshot {
                     }
                     let shard = Arc::make_mut(&mut Arc::make_mut(table).shards[index]);
                     shard.next_expiry = None;
-                    shard.entries.retain(|_, entries| {
-                        entries.retain(|d| d.until > now);
-                        for d in entries.iter() {
-                            shard.next_expiry = earliest(shard.next_expiry, d.until);
+                    shard.keys.retain_active(&shard.entries, now);
+                    shard.entries.retain(|d| {
+                        if d.until <= now {
+                            return false;
                         }
-                        !entries.is_empty()
+                        shard.next_expiry = earliest(shard.next_expiry, d.until);
+                        true
                     });
                     if let Some(next) = shard.next_expiry {
                         self.next_expiry = earliest(self.next_expiry, next);
@@ -223,6 +382,10 @@ impl Record {
 // complete. Deletions precede additions regardless of JSON field order.
 #[derive(Default)]
 struct Delta {
+    // At startup and during a full resync there is no previous base to update.
+    // Build the replacement privately and publish only after validating the whole envelope.
+    full: Option<Snapshot>,
+    origins: std::collections::HashSet<Arc<str>>,
     deleted: Vec<(IpNet, u64)>,
     added: Vec<(IpNet, Decision)>,
 }
@@ -254,16 +417,34 @@ impl Delta {
         }
         let prefix = network(&record.value)?;
         if deleted {
-            self.deleted.push((prefix, record.id));
+            if self.full.is_none() {
+                self.deleted.push((prefix, record.id));
+            }
             return Ok(());
         }
-        if let Some(decision) = record.decision(now)? {
-            self.added.push((prefix, decision));
+        if let Some(mut decision) = record.decision(now)? {
+            if let Some(origin) = self.origins.get(&decision.origin) {
+                decision.origin = Arc::clone(origin);
+            } else {
+                self.origins.insert(Arc::clone(&decision.origin));
+            }
+            if let Some(full) = &mut self.full {
+                full.append(prefix, decision);
+            } else {
+                self.added.push((prefix, decision));
+            }
         }
         Ok(())
     }
 
     fn apply(self, previous: Option<Arc<Snapshot>>, now: Instant) -> Arc<Snapshot> {
+        if let Some(mut full) = self.full {
+            full.finish_build();
+            if full.next_expiry.is_some_and(|t| t <= now) {
+                full.prune(now);
+            }
+            return Arc::new(full);
+        }
         let mut next = previous.unwrap_or_default();
         if !self.deleted.is_empty() || !self.added.is_empty() {
             let snapshot = Arc::make_mut(&mut next);
@@ -424,10 +605,94 @@ mod bench {
         assert_eq!(s.lookup(ip, now, Action::Ban).unwrap().id, 2);
     }
 
+    // A startup build (append + one sort) must equal record-by-record inserts:
+    // same addresses, same decision order per prefix, same dedup by id.
+    #[test]
+    fn full_build_matches_incremental_inserts() {
+        let now = Instant::now();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut records = vec![];
+        for _ in 0..20_000 {
+            let r = next();
+            let net = match r % 5 {
+                0 => format!("10.{}.{}.0/24", r >> 8 & 3, r >> 16 & 7),
+                1 => format!("2001:db8::{:x}", r >> 8 & 63),
+                2 => format!("2001:db8:{:x}::/48", r >> 8 & 7),
+                _ => format!("10.{}.{}.{}", r >> 8 & 3, r >> 16 & 7, r >> 24 & 31),
+            };
+            let action = [Some(Action::Ban), Some(Action::Captcha), None][(r >> 32) as usize % 3];
+            let ttl = Duration::from_secs(1 + (r >> 40) % 7200);
+            // Few ids, so the same id often repeats on the same prefix.
+            records.push((network(&net).unwrap(), (r >> 50) % 50, action, now + ttl));
+        }
+        let decision = |&(_, id, action, until): &(IpNet, u64, Option<Action>, Instant)| Decision {
+            id,
+            action,
+            origin: "cscli".into(),
+            until,
+        };
+        let mut incremental = Snapshot::default();
+        let mut full = Delta {
+            full: Some(Snapshot::default()),
+            ..Default::default()
+        };
+        for r in &records {
+            incremental.insert(r.0, decision(r));
+            full.full.as_mut().unwrap().append(r.0, decision(r));
+        }
+        let full = full.apply(None, now);
+        let dump = |s: &Snapshot| {
+            let mut out = vec![];
+            for tables in &s.prefixes {
+                for (len, table) in tables {
+                    for shard in &table.shards {
+                        let keys: Vec<u128> = match &shard.keys {
+                            Keys::V4(k) => k.iter().map(|&a| u128::from(a)).collect(),
+                            Keys::V6(k) => k.clone(),
+                        };
+                        assert_eq!(keys.len(), shard.entries.len());
+                        let ids: Vec<u64> = shard.entries.iter().map(|d| d.id).collect();
+                        out.push((len.0, keys, ids));
+                    }
+                }
+            }
+            out
+        };
+        assert_eq!(dump(&incremental), dump(&full));
+        for probe in [
+            "10.1.2.3",
+            "10.0.0.9",
+            "2001:db8::5",
+            "2001:db8:3::1",
+            "192.0.2.1",
+        ] {
+            let ip: IpAddr = probe.parse().unwrap();
+            for fallback in [Action::Ban, Action::Captcha] {
+                for t in [now, now + Duration::from_secs(3600)] {
+                    assert_eq!(
+                        incremental.lookup(ip, t, fallback).map(|d| d.id),
+                        full.lookup(ip, t, fallback).map(|d| d.id),
+                    );
+                }
+            }
+        }
+    }
+
     // Keep an Arc to the published snapshot, as the real cache does.
+    // BENCH_N sets the list size (default 250000, addresses in random order).
     #[test]
     #[ignore = "local release-mode microbenchmark, no timing threshold"]
     fn cache_costs() {
+        let n: u32 = std::env::var("BENCH_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(250_000);
         let start = Instant::now();
         let decision = Decision {
             id: 1,
@@ -435,36 +700,56 @@ mod bench {
             origin: "CAPI".into(),
             until: start + Duration::from_secs(3600),
         };
-        let ip = |i: u32| IpAddr::from((0x0a00_0000 + i).to_be_bytes());
+        // Odd multiplier: a bijection on the low 24 bits, so n distinct IPs in random order.
+        let ip = |i: u32| {
+            IpAddr::from((0x0a00_0000 + (i.wrapping_mul(0x9e37_79b1) & 0x00ff_ffff)).to_be_bytes())
+        };
         let addr = |i| IpNet::from(ip(i));
-        let mut snapshot = Arc::new(Snapshot::default());
-        let mut initial = Delta::default();
-        for i in 0..100_000 {
-            initial.added.push((addr(i), decision.clone()));
+        let timer = Instant::now();
+        let mut initial = Delta {
+            full: Some(Snapshot::default()),
+            ..Default::default()
+        };
+        for i in 0..n {
+            initial
+                .full
+                .as_mut()
+                .unwrap()
+                .append(addr(i), decision.clone());
         }
-        snapshot = initial.apply(Some(snapshot), start);
+        let mut snapshot = initial.apply(None, start);
+        let build = timer.elapsed().as_millis();
         let mut changes = vec![];
-        let mut reads = vec![];
+        let mut hits = vec![];
+        let mut misses = vec![];
         for k in 0..15 {
             let delta = Delta {
                 deleted: vec![(addr(k), 1)],
-                added: vec![(addr(k + 100_000), decision.clone())],
+                added: vec![(addr(k + n), decision.clone())],
+                ..Default::default()
             };
             let now = Instant::now();
             let next = delta.apply(Some(snapshot.clone()), start);
             changes.push(now.elapsed().as_micros());
             snapshot = next;
             let now = Instant::now();
-            for i in 0..200_000 {
-                black_box(snapshot.lookup(black_box(ip(i)), start, Action::Ban));
+            for i in 100..200_100 {
+                black_box(snapshot.lookup(black_box(ip(i % n)), start, Action::Ban));
             }
-            reads.push(now.elapsed().as_nanos() / 200_000);
+            hits.push(now.elapsed().as_nanos() / 200_000);
+            let now = Instant::now();
+            for i in 0..200_000u32 {
+                let miss = IpAddr::from((0xc000_0000 + i).to_be_bytes());
+                black_box(snapshot.lookup(black_box(miss), start, Action::Ban));
+            }
+            misses.push(now.elapsed().as_nanos() / 200_000);
         }
         changes.sort();
-        reads.sort();
+        hits.sort();
+        misses.sort();
         println!(
-            "100k IPv4, median of 15 runs: delta {} us, lookup {} ns",
-            changes[7], reads[7]
+            "{n} IPv4 random order: startup build {build} ms, median of 15: delta {} us, lookup hit {} ns, miss {} ns",
+            changes[7], hits[7], misses[7]
         );
     }
 }

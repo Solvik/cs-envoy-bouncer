@@ -44,6 +44,16 @@ fn value<T: DeserializeOwned>(input: &[u8]) -> Result<Option<(T, usize)>, &'stat
 }
 
 impl Decoder {
+    pub fn new(startup: bool) -> Self {
+        Self {
+            delta: Delta {
+                full: startup.then(super::Snapshot::default),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     pub fn feed(&mut self, data: &[u8], now: Instant) -> Result<(), &'static str> {
         use State::*;
         self.pending.extend_from_slice(data);
@@ -220,7 +230,7 @@ mod tests {
 
     #[test]
     fn large_startup_retains_only_the_unfinished_record_as_json() {
-        let mut decoder = Decoder::default();
+        let mut decoder = Decoder::new(true);
         let now = Instant::now();
         decoder.feed(br#"{"deleted":null,"new":["#, now).unwrap();
         for id in 0..12_000 {
