@@ -21,6 +21,8 @@ spec:
         - {name: secret, mountPath: /run/secrets, readOnly: true}
         - {name: fixtures, subPath: acquis.yaml, mountPath: /etc/crowdsec/acquis.d/appsec.yaml}
         - {name: fixtures, subPath: appsec.yaml, mountPath: /etc/crowdsec/appsec-configs/integration.yaml}
+        - {name: fixtures, subPath: challenge.yaml, mountPath: /etc/crowdsec/appsec-configs/challenge.yaml}
+        - {name: fixtures, subPath: rule_status.yaml, mountPath: /etc/crowdsec/appsec-rules/status.yaml}
         - {name: fixtures, subPath: rule.yaml, mountPath: /etc/crowdsec/appsec-rules/marker.yaml}
   volumes:
     - name: secret

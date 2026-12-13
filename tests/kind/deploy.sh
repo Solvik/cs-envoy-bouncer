@@ -24,6 +24,7 @@ kubectl -n protected create secret generic bouncer --from-file=bouncer_key_envoy
 kubectl -n protected create configmap fixtures \
     --from-file=tests/integration/acquis.yaml --from-file=tests/integration/appsec.yaml \
     --from-file=tests/integration/rule.yaml --from-file=tests/integration/check.py \
+    --from-file=tests/integration/challenge.yaml --from-file=tests/integration/rule_status.yaml \
     --from-file=tests/integration/backend.py
 kubectl -n protected apply -f tests/kind/fixtures.yaml
 kubectl apply --dry-run=server -f examples/gateway/backend.yaml
