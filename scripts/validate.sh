@@ -9,6 +9,8 @@ set -- --rm --network none \
     -v "$PWD/examples/standalone/envoy.yaml:/etc/envoy/envoy.yaml:ro" \
     -v "$PWD/tests/integration/bouncer_key:/run/secrets/bouncer_key:ro"
 if [ -n "$dir" ]; then
+    # Envoy runs as UID 65532: buildx creates its output directory as 0700.
+    chmod a+rx "$dir" && chmod a+r "$dir"/*.so
     set -- "$@" -v "$(cd "$dir" && pwd):/dynamic-modules:ro" -e ENVOY_DYNAMIC_MODULES_SEARCH_PATH=/dynamic-modules
 fi
 if [ -n "$platform" ]; then set -- "$@" --platform "$platform"; fi
