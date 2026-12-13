@@ -7,7 +7,6 @@ RUN rustup component add clippy rustfmt
 FROM toolchain AS sdk-1.40
 ENV FEATURES=""
 COPY scripts/prepare-sdk.sh scripts/envoy-1.40.2.patch scripts/
-COPY poc-dynmod/ poc-dynmod/
 RUN ./scripts/prepare-sdk.sh
 COPY Cargo.lock ./
 
