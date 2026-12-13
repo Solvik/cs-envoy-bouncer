@@ -1,11 +1,6 @@
 # Installing cs-envoy-bouncer
 
-`cs-envoy-bouncer` is a CrowdSec bouncer that runs inside Envoy as a native [dynamic module](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/advanced/dynamic_modules). It needs no extra process or sidecar. It:
-
-- checks client IPs against CrowdSec LAPI decisions, from a cache shared by all Envoy workers, in stream or live mode;
-- streams request bodies to CrowdSec AppSec before Envoy forwards them, with no 1 MiB limit;
-- serves ban pages, captcha (Turnstile, hCaptcha or reCAPTCHA) and the AppSec bot challenge;
-- sends usage metrics to LAPI.
+This guide installs the bouncer on Envoy Gateway or on standalone Envoy. See the [README](README.md) for an overview.
 
 ## What a release ships
 
@@ -161,55 +156,24 @@ docker run --rm -v "$PWD/envoy.yaml:/etc/envoy/envoy.yaml:ro" \
 
 ## 3. Configuration
 
-The filter configuration is JSON: `filter_config` in Envoy, `config` in an `EnvoyExtensionPolicy`. At least one of `lapi` and `appsec` is required. An unknown option makes the configuration fail to load.
+The filter configuration is JSON: `filter_config` in Envoy, `config` in an `EnvoyExtensionPolicy`. A minimal start:
 
 ```json
 {
-  "lapi": {"cluster": "lapi", "api_key_file": "/run/secrets/bouncer_key", "startup_action": "deny"},
-  "appsec": {"cluster": "appsec", "max_body_bytes": 67108864, "failure_action": "deny"}
+  "lapi": {"cluster": "lapi", "api_key_file": "/run/secrets/bouncer_key"},
+  "appsec": {"cluster": "appsec", "failure_action": "deny"}
 }
 ```
 
-| Option | Default | Behavior |
-| --- | --- | --- |
-| `lapi.cluster` or `lapi.backend_alias` | required for LAPI | Envoy cluster, or an alias from the route's extension backends (live mode only). |
-| `lapi.api_key_file` or `lapi.api_key` | required for LAPI | Read when the configuration loads. Reload the configuration to rotate the key. |
-| `lapi.mode` | `stream` | `stream` polls the LAPI stream into a shared cache. `live` queries LAPI per IP and caches the answer. |
-| `lapi.update_frequency` | 10 | Stream mode. Seconds between polls. |
-| `lapi.timeout_ms` | 30000 (stream), 200 (live) | Timeout of one LAPI call. |
-| `lapi.cache_expiration` | 1 | Live mode. Seconds to cache an answer, as one number or `{"allow": n, "deny": n}`. |
-| `lapi.startup_action` | `passthrough` | Stream mode, before the first snapshot arrives: `passthrough`, `deny` (503) or `wait` (up to `lapi.startup_timeout_ms`, default 1000). |
-| `lapi.failure_action` | `passthrough` | When LAPI fails, cached decisions still apply. A miss continues, or gets a 503 with `deny`. |
-| `appsec.cluster` or `appsec.backend_alias` | required for AppSec | AppSec endpoint. |
-| `appsec.api_key_file` or `appsec.api_key` | the LAPI key | Required when AppSec runs without LAPI. |
-| `appsec.path` | `/` | Path of the AppSec request, without query string. |
-| `appsec.max_body_bytes` | 67108864 | A request with a larger body gets a 413. |
-| `appsec.timeout_ms` | 30000 | AppSec call timeout. `send_timeout_ms` and `process_timeout_ms` are optional finer deadlines. |
-| `appsec.failure_action` | `deny` | On AppSec errors, return a 503 (`deny`) or let the request through (`passthrough`). |
-| `appsec.always_send` | `false` | Also inspect requests that LAPI already blocked. They stay blocked. |
-| `appsec.internal_path` | `/crowdsec-internal/challenge/` | Reserved prefix of the bot challenge. |
-| `appsec.reserve_internal_path` | `true` | Set to `false` to stop reserving that prefix (see below). |
-| `ban.status_code` | 403 | 400 to 599. AppSec bans use the `http_status` of the verdict when it is valid, for example 429 from `RateLimit()`. |
-| `ban.template` | built-in page | Path to a static HTML file. |
-| `ban.redirect_location` | unset | Send a 302 to this URL instead of the ban page. |
-| `fallback_remediation` | `ban` | Remediation for unknown decision types: `ban` or `captcha`. |
-| `captcha.*` | unset | Enables captcha: `provider` (`turnstile`, `hcaptcha` or `recaptcha`), `site_key`, `secret_key[_file]`, `cookie_secret[_file]` (at least 32 bytes), `cluster` or `backend_alias` of the provider, `timeout_ms` (3000), `expiration` (3600 seconds, cookie lifetime), `template` (HTML containing `{{form}}`). |
-| `metrics.enabled`, `metrics.interval` | on with LAPI, 1800 | Usage metrics sent to LAPI, and their interval in seconds. |
-| `access_metadata` | `false` | Expose the `crowdsec` dynamic metadata to access logs. |
-| `excluded_locations` | `[]` | Exact paths, compared without the query string, that skip all checks. |
+Before you go to production, review these options:
 
-When several decisions match an IP, a ban always wins over a captcha.
+- `lapi.mode` (`stream` or `live`);
+- `lapi.startup_action` and `lapi.failure_action`, which decide what happens when LAPI is unreachable;
+- `appsec.failure_action` and `appsec.max_body_bytes`;
+- `excluded_locations`, for health checks;
+- `{"appsec":false}` on gRPC streaming routes.
 
-Per-route overrides go in `DynamicModuleFilterPerRoute`, on a route or a virtual host:
-
-| Option | Default | Effect |
-| --- | --- | --- |
-| `enabled` | `true` | `false` skips every check. |
-| `lapi` | `true` | `false` skips the LAPI decision check. |
-| `appsec` | `true` | `false` skips AppSec. Use it on gRPC streaming and other endless request bodies, because AppSec holds the body until its verdict. |
-| `reserve_internal_path` | `true` | `false` makes the challenge prefix an ordinary path on this route or virtual host. |
-
-Envoy does not merge per-route configurations: it applies only the most specific one. A route-level config therefore replaces the one on its virtual host entirely.
+[CONFIGURATION.md](CONFIGURATION.md) lists every option and its default.
 
 ## Bot challenge
 
@@ -220,7 +184,7 @@ With CrowdSec 1.8 or later, AppSec can answer with a challenge page (proof of wo
 
 The filter must therefore run on a route that matches that prefix. With Envoy Gateway, add an `HTTPRoute` for `PathPrefix /crowdsec-internal/challenge/` and list it in the `EnvoyExtensionPolicy`.
 
-Challenge precedence: ban > challenge > captcha > allow.
+Challenge precedence: ban > challenge > captcha > allow. Details and CrowdSec settings are in [CONFIGURATION.md](CONFIGURATION.md#bot-challenge).
 
 ## Checking that it works
 
