@@ -47,11 +47,17 @@ When you upgrade Envoy or Envoy Gateway to a new minor, switch to the module or 
 2. To use AppSec, enable an AppSec acquisition listening on a port Envoy can reach (7422 by default), as described in the [CrowdSec AppSec docs](https://docs.crowdsec.net/docs/appsec/quickstart/). The tested setup is in [`tests/integration/acquis.yaml`](tests/integration/acquis.yaml) and [`tests/integration/appsec.yaml`](tests/integration/appsec.yaml). It uses 64 MiB bodies: raise `SetMaxBodySize` in the `on_load` hook if you inspect large uploads.
 3. For the bot challenge, install the hub collection `crowdsecurity/appsec-bot-challenge`.
 
+On Kubernetes, the quick start in section 2a installs CrowdSec with the official chart and registers the key for you.
+
 ## 2a. Envoy Gateway (Helm)
 
 The official `gateway-helm` chart installs the controller. The Envoy pods it creates are described by an `EnvoyProxy` resource, which supports dynamic modules natively. No fork and no extra chart are needed.
 
-1. Install or upgrade Envoy Gateway with extension backends enabled:
+### Quick start
+
+Four steps, from an empty cluster to a protected demo app. Each command uses an official chart or a file from [`examples/gateway/`](examples/gateway).
+
+1. Install Envoy Gateway with extension backends enabled:
 
    ```sh
    helm upgrade --install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 \
@@ -59,72 +65,98 @@ The official `gateway-helm` chart installs the controller. The Envoy pods it cre
      --set config.envoyGateway.extensionApis.enableExtensionBackends=true
    ```
 
-2. Store the bouncer key in the namespace where Envoy Gateway runs the proxy pods. With the default chart settings, that is the controller namespace, not the Gateway's (with `provider.kubernetes.deploy.type: GatewayNamespace`, it is the Gateway's namespace):
+2. Create a bouncer key, then store it twice: once for CrowdSec, which registers it, and once in the namespace where Envoy Gateway runs the proxy pods. With the default chart settings, that is `envoy-gateway-system`.
 
    ```sh
-   kubectl -n envoy-gateway-system create secret generic crowdsec-key --from-literal=bouncer_key='<key>'
+   KEY=$(openssl rand -hex 32)
+   kubectl create namespace crowdsec
+   kubectl -n crowdsec create secret generic crowdsec-envoy-key --from-literal=bouncer_key="$KEY"
+   kubectl -n envoy-gateway-system create secret generic crowdsec-key --from-literal=bouncer_key="$KEY"
    ```
 
-3. Point the `EnvoyProxy` at the image that matches the Envoy version of your Envoy Gateway (1.10.x ships Envoy 1.40.x), and declare the module:
+   With `provider.kubernetes.deploy.type: GatewayNamespace`, create `crowdsec-key` in the Gateway's namespace instead.
 
-   ```yaml
-   apiVersion: gateway.envoyproxy.io/v1alpha1
-   kind: EnvoyProxy
-   metadata: {name: bouncer, namespace: protected}
-   spec:
-     provider:
-       type: Kubernetes
-       kubernetes:
-         envoyDeployment:
-           container:
-             image: ghcr.io/solvik/cs-envoy-bouncer/envoy:distroless-v1.40
-             volumeMounts:
-               - {name: key, mountPath: /run/crowdsec, readOnly: true}
-           pod:
-             volumes:
-               - {name: key, secret: {secretName: crowdsec-key}}
-     dynamicModules:
-       - name: crowdsec
-         source:
-           type: Local
-           local: {path: /usr/lib/envoy/dynamic-modules/libcrowdsec.so}
-         doNotClose: true
+3. Install CrowdSec with LAPI and AppSec. Skip this step if you already run CrowdSec: register the key with `cscli bouncers add envoy --key "$KEY"`, then adapt the service names in step 4.
+
+   ```sh
+   helm repo add crowdsec https://crowdsecurity.github.io/helm-charts
+   helm upgrade --install crowdsec crowdsec/crowdsec -n crowdsec \
+     -f https://raw.githubusercontent.com/Solvik/cs-envoy-bouncer/main/examples/gateway/crowdsec-values.yaml
    ```
 
-   To keep the stock Envoy image instead, add an init container running `ghcr.io/solvik/cs-envoy-bouncer:vX.Y.Z-envoy1.40`. It copies `libcrowdsec.so` into an `emptyDir` volume mounted at `/dynamic-modules`. Mount that volume in the Envoy container too, and point `dynamicModules[].source.local.path` at the file there. See [`examples/gateway/gateway.yaml`](examples/gateway/gateway.yaml), which mounts it at `/etc/envoy/dynamic-modules`.
+4. Deploy [`quickstart.yaml`](examples/gateway/quickstart.yaml), which contains:
 
-4. Reference the `EnvoyProxy` from your `Gateway` (`spec.infrastructure.parametersRef`), then attach the filter to your routes with an `EnvoyExtensionPolicy`:
+   - the `EnvoyProxy` using the bouncer image;
+   - a `Gateway`;
+   - a demo app and its `HTTPRoute`;
+   - the `ReferenceGrant` that lets the policy reach CrowdSec;
+   - the `EnvoyExtensionPolicy`.
 
-   ```yaml
-   apiVersion: gateway.envoyproxy.io/v1alpha1
-   kind: EnvoyExtensionPolicy
-   metadata: {name: crowdsec, namespace: protected}
-   spec:
-     targetRefs:
-       - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: app}
-     backends:
-       - name: lapi
-         backendRef: {name: crowdsec, namespace: crowdsec, port: 8080}
-       - name: appsec
-         backendRef: {name: crowdsec-appsec, namespace: crowdsec, port: 7422}
-     dynamicModule:
-       - name: crowdsec
-         filterName: crowdsec
-         config:
-           lapi:
-             mode: live
-             backend_alias: lapi
-             api_key_file: /run/crowdsec/bouncer_key
-           appsec:
-             backend_alias: appsec
-             failure_action: deny
+   ```sh
+   kubectl apply -f https://raw.githubusercontent.com/Solvik/cs-envoy-bouncer/main/examples/gateway/quickstart.yaml
    ```
 
-   Cross-namespace `backendRef`s need a `ReferenceGrant` in the CrowdSec namespace. With Envoy Gateway, LAPI stream mode needs an explicit cluster, so use `mode: live` with `backend_alias`.
+Try it. On minikube or kind, the Gateway gets no external address, so forward a port:
 
-5. For the bot challenge, route the reserved prefix `/crowdsec-internal/challenge/` through a route covered by the policy (see [Bot challenge](#bot-challenge)).
+```sh
+kubectl -n envoy-gateway-system port-forward \
+  $(kubectl -n envoy-gateway-system get svc -l gateway.envoyproxy.io/owning-gateway-name=web -o name) 8080:80 &
+curl -i localhost:8080/        # 200 hello
+curl -i localhost:8080/.env    # 403, blocked by AppSec
+```
 
-The full tested manifest is [`examples/gateway/gateway.yaml`](examples/gateway/gateway.yaml). [`tests/kind/run.sh`](tests/kind/run.sh) runs it on kind.
+Through a port-forward, Envoy sees the client as `127.0.0.1`. To test a ban:
+
+```sh
+kubectl -n crowdsec exec deploy/crowdsec-lapi -- cscli decisions add --ip 127.0.0.1 --duration 2m
+curl -i localhost:8080/        # 403, ban page
+```
+
+### Protecting your own routes
+
+Keep these resources from `quickstart.yaml`, and point the policy's `targetRefs` at your own `HTTPRoute`s (or at a `Gateway`):
+
+- the `EnvoyProxy`, referenced from your `Gateway`'s `spec.infrastructure.parametersRef`;
+- the `ReferenceGrant`;
+- the `EnvoyExtensionPolicy`.
+
+The policy uses LAPI live mode: with Envoy Gateway, stream mode needs an explicit Envoy cluster. [CONFIGURATION.md](CONFIGURATION.md) lists every option of its `config` block.
+
+Pick the bouncer image that matches the Envoy version of your Envoy Gateway. Envoy Gateway 1.10.x ships Envoy 1.40.x, so it needs `envoy:distroless-v1.40` (see [Compatibility](#compatibility)).
+
+For the bot challenge, also route the reserved prefix `/crowdsec-internal/challenge/` through a route covered by the policy (see [Bot challenge](#bot-challenge)).
+
+### Keeping the stock Envoy image
+
+Instead of the bouncer image, an init container can copy the module into a shared volume:
+
+```yaml
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        container:
+          image: envoyproxy/envoy:distroless-v1.40.2
+          volumeMounts:
+            - {name: key, mountPath: /run/crowdsec, readOnly: true}
+            - {name: modules, mountPath: /dynamic-modules, readOnly: true}
+        initContainers:
+          - name: crowdsec-module
+            image: ghcr.io/solvik/cs-envoy-bouncer:envoy1.40
+            volumeMounts:
+              - {name: modules, mountPath: /dynamic-modules}
+        pod:
+          volumes:
+            - {name: key, secret: {secretName: crowdsec-key}}
+            - {name: modules, emptyDir: {}}
+  dynamicModules:
+    - name: crowdsec
+      source:
+        type: Local
+        local: {path: /dynamic-modules/libcrowdsec.so}
+      doNotClose: true
+```
 
 ## 2b. Standalone Envoy
 
@@ -139,7 +171,7 @@ The Envoy project publishes no official Helm chart for Envoy alone. Whatever dep
 With Docker (the image runs as UID 65532, which must be able to read the key file):
 
 ```sh
-docker run -d --name envoy -p 8080:8080 \
+docker run -d --name envoy -p 10000:10000 \
   -v "$PWD/envoy.yaml:/etc/envoy/envoy.yaml:ro" \
   -v "$PWD/bouncer_key:/run/secrets/bouncer_key:ro" \
   ghcr.io/solvik/cs-envoy-bouncer/envoy:distroless-v1.40

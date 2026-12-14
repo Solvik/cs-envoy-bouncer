@@ -25,17 +25,25 @@ A module only loads in the Envoy minor it was built for. Tested with CrowdSec 1.
 
 ## Quick start
 
-With Envoy Gateway, point your `EnvoyProxy` at the image that matches your Envoy minor, then attach the filter to your routes with an `EnvoyExtensionPolicy`:
+On Kubernetes with Envoy Gateway, from an empty cluster to a protected demo app:
 
-```yaml
-envoyDeployment:
-  container:
-    image: ghcr.io/solvik/cs-envoy-bouncer/envoy:distroless-v1.40
+```sh
+helm upgrade --install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 \
+  -n envoy-gateway-system --create-namespace \
+  --set config.envoyGateway.extensionApis.enableExtensionBackends=true
+KEY=$(openssl rand -hex 32)
+kubectl create namespace crowdsec
+kubectl -n crowdsec create secret generic crowdsec-envoy-key --from-literal=bouncer_key="$KEY"
+kubectl -n envoy-gateway-system create secret generic crowdsec-key --from-literal=bouncer_key="$KEY"
+helm repo add crowdsec https://crowdsecurity.github.io/helm-charts
+helm upgrade --install crowdsec crowdsec/crowdsec -n crowdsec \
+  -f https://raw.githubusercontent.com/Solvik/cs-envoy-bouncer/main/examples/gateway/crowdsec-values.yaml
+kubectl apply -f https://raw.githubusercontent.com/Solvik/cs-envoy-bouncer/main/examples/gateway/quickstart.yaml
 ```
 
-With plain Envoy, use the same image instead of `envoyproxy/envoy:distroless-v1.40`, and add the `crowdsec` filter to your listener.
+With plain Envoy, replace `envoyproxy/envoy:distroless-v1.40.x` with `ghcr.io/solvik/cs-envoy-bouncer/envoy:distroless-v1.40`, and add the `crowdsec` filter to your listener.
 
-[INSTALL.md](INSTALL.md) walks through both setups, including the CrowdSec side.
+[INSTALL.md](INSTALL.md) explains each step, how to test it, and how to protect your own routes.
 
 ## Documentation
 

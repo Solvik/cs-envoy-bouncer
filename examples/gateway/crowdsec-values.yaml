@@ -1,0 +1,22 @@
+# Values for the official CrowdSec chart (helm repo crowdsec,
+# https://crowdsecurity.github.io/helm-charts): LAPI plus AppSec, no log agent.
+# The bouncer key comes from the Secret crowdsec-envoy-key, registered at start.
+agent:
+  enabled: false
+lapi:
+  env:
+    - name: BOUNCER_KEY_envoy
+      valueFrom:
+        secretKeyRef: {name: crowdsec-envoy-key, key: bouncer_key}
+appsec:
+  enabled: true
+  acquisitions:
+    - source: appsec
+      listen_addr: "0.0.0.0:7422"
+      path: /
+      appsec_config: crowdsecurity/virtual-patching
+      labels:
+        type: appsec
+  env:
+    - name: COLLECTIONS
+      value: "crowdsecurity/appsec-virtual-patching"
